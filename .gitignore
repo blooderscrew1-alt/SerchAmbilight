@@ -1,0 +1,15 @@
+*.iml
+.gradle
+/local.properties
+/.idea
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+app/build
+/.kotlin
+/build-log*.txt
+/lint-log.txt
+/ov_xuper*.png

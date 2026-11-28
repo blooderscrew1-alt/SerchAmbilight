@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+
+    <!-- Fondo -->
+    <path
+        android:fillColor="#070B14"
+        android:pathData="M0,0h320v180h-320z" />
+
+    <!-- Pantalla -->
+    <path
+        android:fillColor="#101827"
+        android:pathData="M26,30h268v120h-268z" />
+    <path
+        android:fillColor="#162033"
+        android:pathData="M32,36h256v108h-256z" />
+
+    <!-- Perímetro LED -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M24,26h272v5h-272z" />
+    <path
+        android:fillColor="#34D399"
+        android:pathData="M24,149h272v5h-272z" />
+    <path
+        android:fillColor="#8B5CF6"
+        android:pathData="M21,26h5v128h-5z" />
+    <path
+        android:fillColor="#FBBF24"
+        android:pathData="M294,26h5v128h-5z" />
+
+    <!-- Detalle central -->
+    <path
+        android:fillColor="#1E3A5F"
+        android:pathData="M112,78h96v6h-96z" />
+    <path
+        android:fillColor="#243247"
+        android:pathData="M132,92h56v4h-56z" />
+
+</vector>

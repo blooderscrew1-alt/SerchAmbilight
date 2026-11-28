@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SerchAmbilight</string>
+    <string name="accessibility_label">SerchAmbilight · auto-permiso</string>
+    <string name="accessibility_description">Confirma automáticamente el diálogo de captura de pantalla para que Ambilight pueda arrancar sin mando cuando el TV Box se enciende.</string>
+    <string name="notification_channel">Servicio Ambilight</string>
+    <string name="notification_channel_desc">Mantiene la sincronización de luces activa en segundo plano.</string>
+    <string name="notification_stop">Detener</string>
+    <string name="notification_capture">Activar captura</string>
+</resources>

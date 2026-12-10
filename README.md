@@ -21,6 +21,7 @@ El proyecto vive completo en `D:\descargas\code AI\SerchAmbilight`. Sólo el SDK
 - **Audio reactivo** con 8 bandas calculadas en el TV Box (micrófono).
 - **Descubrimiento UDP** del ESP32 y **configuración Wi-Fi** desde el propio TV Box o desde el móvil.
 - **Mando web** servido por el TV Box y accesible con un QR.
+- **Alexa (opcional)**: la tira aparece como una luz Philips Hue con Espalexa (encendido, brillo y color por voz).
 
 ---
 
@@ -132,6 +133,25 @@ Abre **Calibrar LEDs**. El punto blanco recorre la tira en el mismo orden en que
 En **Principal → Mando QR**, escanea el código con el móvil. El móvil debe estar en la misma Wi-Fi que el TV Box. Desde la página puedes encender/apagar, cambiar brillo, velocidad, efecto, color, perfiles, calibrar contadores y lanzar pruebas. Las pruebas se muestran 1,5 s y después vuelve el efecto activo.
 
 Si el puerto `8080` está ocupado, cámbialo en **Configuración → Puerto del mando web**.
+
+### Alexa (opcional)
+
+El firmware puede anunciarse en Alexa como una luz Philips Hue usando [Espalexa](https://github.com/Aircoookie/Espalexa). Viene activado con `#define ENABLE_ALEXA 1` al principio de `esp32/sketch_oct22a.ino` y funciona a la vez que el modo Pantalla y el portal del ESP32.
+
+1. Instala la librería en Arduino IDE: **Herramientas → Administrar bibliotecas**, busca **Espalexa** (Christian Schwinne) e instálala. También sirve `arduino-cli lib install Espalexa`.
+2. Placa **ESP32C3 Dev Module**, Flash 4 MB, partición por defecto y **USB CDC On Boot: Enabled** (para el monitor serie del Super Mini). Los datos de la tira van en **GPIO 21**.
+3. Flashea y conecta el ESP32 a la Wi-Fi de **2,4 GHz** (el C3 no tiene 5 GHz). El portal del ESP32 sigue en el puerto **80**; Espalexa comparte ese servidor y añade `/description.xml`, `/espalexa` y la API `/api/...`. El mando web de la app es otro servidor, en el puerto 8080 del TV Box.
+4. En la app de Alexa: **Dispositivos → + → Añadir dispositivo → Otro → Detectar dispositivo**. Debe aparecer **Tira TV**; puedes renombrarla.
+5. Prueba: «Alexa, enciende la tira», «Alexa, pon la tira al 30 %», «Alexa, pon la tira en rojo».
+
+Comportamiento:
+
+- Encendido, apagado y brillo se aplican siempre, también mientras la TV envía imagen.
+- El color por voz cambia a **color fijo**. Si el TV Box sigue enviando fotogramas, el siguiente vuelve al modo Pantalla; para que el color se quede, detén la captura en la app.
+- El apagado por Alexa se mantiene aunque sigan llegando fotogramas, porque el firmware los ignora con `isPowerOn = false`. Un `SET_POWER true` de la app (por ejemplo al desbloquear el móvil) puede volver a encenderla.
+- Si no quieres Alexa, pon `#define ENABLE_ALEXA 0`: compila sin la librería y libera unos 26 KB de flash.
+- Si el Echo no la descubre, comprueba que esté en la misma red y banda de 2,4 GHz, que el router no tenga **aislamiento de clientes** y que no bloquee **multicast/SSDP** (puerto 1900).
+- El nombre anunciado se cambia en `espalexa.addDevice("Tira TV", ...)` antes de flashear.
 
 ---
 

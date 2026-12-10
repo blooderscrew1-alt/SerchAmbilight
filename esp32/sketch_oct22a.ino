@@ -6,8 +6,18 @@
 #include <FastLED.h>
 #include <esp_task_wdt.h>
 
+// ---- Alexa (opcional) ------------------------------------------------
+// 1 = la tira aparece en Alexa como una luz Philips Hue (encendido, brillo
+// y color). Requiere la librería Espalexa de Aircoookie y un Echo real en la
+// misma red Wi-Fi de 2.4 GHz. Ponlo a 0 si no lo usas.
+#define ENABLE_ALEXA 1
+#if ENABLE_ALEXA
+#define ESPALEXA_MAXDEVICES 1
+#include <Espalexa.h>
+#endif
+
 // ================= CONFIGURACIÓN DE HARDWARE =================
-// FastLED Nativo: WS2811 / WS2812B / SK6812 en GPIO 8 con renderizado ultra-rápido (< 1ms).
+// FastLED Nativo: WS2811 / WS2812B / SK6812 en GPIO 21 con renderizado ultra-rápido (< 1ms).
 #define LED_PIN       21        // Pin de datos para ESP32 (GPIO 21)
 #define MAX_LEDS      1500     // Capacidad máxima de LEDs (Soporte extendido para tiras largas)
 #define LED_TYPE      WS2811   // O WS2812B (Para tiras de 12V WS2811: 1 CI/chip controla 3 LEDs físicos)
@@ -24,6 +34,14 @@ WiFiUDP udp2;
 WebServer server(80);
 DNSServer dnsServer;
 Preferences prefs;
+
+#if ENABLE_ALEXA
+// Espalexa comparte el WebServer del portal: sólo puede haber un servidor en
+// el puerto 80. Se arranca cuando hay IP de la red (no en modo AP).
+Espalexa espalexa;
+bool alexaStarted = false;
+uint32_t lastAlexaAttempt = 0;
+#endif
 
 const byte DNS_PORT = 53;
 IPAddress apIP(192, 168, 4, 1);
@@ -91,6 +109,9 @@ void handleConnect();
 void handleForget();
 void handleStatus();
 void handleNotFound();
+#if ENABLE_ALEXA
+void alexaChanged(EspalexaDevice* d);
+#endif
 void processUdpSocket(WiFiUDP &socket, int portNum);
 void sendBeacon();
 void renderEffects();
@@ -164,6 +185,13 @@ void setup() {
   server.onNotFound(handleNotFound);
   server.begin();
 
+#if ENABLE_ALEXA
+  // Se registra aquí; Espalexa arranca en loop() cuando haya IP de la red.
+  // El nombre se puede cambiar después desde la app de Alexa.
+  espalexa.addDevice("Tira TV", alexaChanged, EspalexaDeviceType::color,
+                     isPowerOn ? masterBrightness : 0);
+#endif
+
   // 5. Iniciar puertos UDP (FastLED 4210 / 4142)
   udp1.begin(PRIMARY_PORT);
   udp2.begin(SECONDARY_PORT);
@@ -204,7 +232,23 @@ void loop() {
   }
 
   dnsServer.processNextRequest();
+#if ENABLE_ALEXA
+  // Espalexa necesita una IP de la red local para unirse al multicast SSDP.
+  // Hasta que el portal esté conectado, el servidor del portal se atiende solo.
+  if (!alexaStarted && WiFi.status() == WL_CONNECTED &&
+      (lastAlexaAttempt == 0 || millis() - lastAlexaAttempt > 3000)) {
+    lastAlexaAttempt = millis();
+    alexaStarted = espalexa.begin(&server);
+    // Espalexa reemplaza onNotFound con su propio 404. Recuperamos el del
+    // portal, que reenvía las llamadas /api/... de Alexa a Espalexa.
+    server.onNotFound(handleNotFound);
+    Serial.printf("[Alexa] Espalexa %s\n", alexaStarted ? "listo" : "no pudo iniciar");
+  }
+  if (alexaStarted) espalexa.loop();
+  else server.handleClient();
+#else
   server.handleClient();
+#endif
 
   // Vigila el escaneo asíncrono sin bloquear el portal
   if (scanState == SCAN_RUNNING) {
@@ -261,6 +305,51 @@ void loop() {
     FastLED.show();
   }
 }
+
+#if ENABLE_ALEXA
+// Alexa emula una luz Philips Hue.
+// - Encendido/apagado y brillo se aplican siempre, incluso en modo pantalla.
+// - El color pasa a modo color sólido. Si el TV Box sigue enviando fotogramas,
+//   el siguiente frame vuelve al modo pantalla: para usar colores por voz,
+//   pausa el ambilight en la app.
+void alexaChanged(EspalexaDevice* d) {
+  if (d == nullptr) return;
+  const uint8_t value = d->getValue();   // 0 = apagado, 1..255 = brillo
+  const EspalexaDeviceProperty prop = d->getLastChangedProperty();
+  Serial.printf("[Alexa] value=%u prop=%u rgb=%u,%u,%u\n",
+                value, (unsigned)prop, d->getR(), d->getG(), d->getB());
+
+  if (value == 0) {
+    isPowerOn = false;
+    lastPowerOffAt = millis();
+    if (currentEffect == 0) lastPacketTime = 0;
+    fill_solid(leds, MAX_LEDS, CRGB::Black);
+    FastLED.show();
+    return;
+  }
+
+  masterBrightness = value;
+  FastLED.setBrightness(masterBrightness);
+
+  if (prop == EspalexaDeviceProperty::hs || prop == EspalexaDeviceProperty::xy) {
+    solidColor = CRGB(d->getR(), d->getG(), d->getB());
+    currentEffect = 1;
+    lastPacketTime = 0;
+  }
+
+  // Si la TV no está enviando imagen (o hay un efecto local), muestra algo.
+  const bool framesActive = (currentEffect == 0) && lastPacketTime != 0 &&
+                            (millis() - lastPacketTime < 5000);
+  if (!framesActive) {
+    if (currentEffect == 0) currentEffect = 1;
+    fill_solid(leds, activeTotalLeds, solidColor);
+  }
+
+  isPowerOn = true;
+  lastPowerOffAt = 0;
+  FastLED.show();
+}
+#endif
 
 // ================= ENVÍO DE TELEMETRÍA (BEACON) =================
 void sendBeacon() {
@@ -1289,6 +1378,14 @@ void handleStatus() {
 }
 
 void handleNotFound() {
+#if ENABLE_ALEXA
+  // Las llamadas /api/... de Alexa llegan aquí porque Espalexa comparte este
+  // servidor. Hay que dárselas antes de redirigir al portal cautivo.
+  if (alexaStarted) {
+    String body = server.hasArg("plain") ? server.arg("plain") : server.arg(0);
+    if (espalexa.handleAlexaApiCall(server.uri(), body)) return;
+  }
+#endif
   server.sendHeader("Location", "http://192.168.4.1/", true);
   server.send(302, "text/plain", "");
 }

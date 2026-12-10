@@ -1,6 +1,6 @@
 {
-  "versionCode": 13,
-  "versionName": "1.1.9",
-  "url": "https://github.com/blooderscrew1-alt/SerchAmbilight/releases/download/v1.1.9/SerchAmbilight-v1.1.9.apk",
+  "versionCode": 14,
+  "versionName": "1.1.10",
+  "url": "https://github.com/blooderscrew1-alt/SerchAmbilight/releases/download/v1.1.10/SerchAmbilight-v1.1.10.apk",
   "notes": "Corrige la captura que se quedaba congelada en silencio (vigilante de accesibilidad y reintento automático) y estabiliza el color con imagen quieta: brillo automático suavizado (AUTO_BRIGHT_STEP reducido de 0.06f a 0.04f), rescate de bordes con histéresis aumentada (5 confirmaciones para activar/desactivar en lugar de 2/3), y watchdog de captura más estricto. Evita que la tira se apague a los 5 s cuando la imagen no cambia reenviando el último fotograma."
 }

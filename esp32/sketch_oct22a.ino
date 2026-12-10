@@ -8,7 +8,7 @@
 
 // ================= CONFIGURACIÓN DE HARDWARE =================
 // FastLED Nativo: WS2811 / WS2812B / SK6812 en GPIO 8 con renderizado ultra-rápido (< 1ms).
-#define LED_PIN       8        // Pin de datos para ESP32 (GPIO 8)
+#define LED_PIN       21        // Pin de datos para ESP32 (GPIO 21)
 #define MAX_LEDS      1500     // Capacidad máxima de LEDs (Soporte extendido para tiras largas)
 #define LED_TYPE      WS2811   // O WS2812B (Para tiras de 12V WS2811: 1 CI/chip controla 3 LEDs físicos)
 #define COLOR_ORDER   GRB      // Orden de color de la tira (GRB / RGB)

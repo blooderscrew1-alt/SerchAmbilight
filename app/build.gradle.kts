@@ -4,7 +4,7 @@ plugins {
 
 // Nombre usado tanto en el manifest como en el archivo APK generado, para
 // identificar siempre la versión instalable sin abrirla.
-val appVersionName = "1.1.8"
+val appVersionName = "1.1.9"
 val appApkName = "SerchAmbilight-v$appVersionName.apk"
 
 android {
@@ -19,7 +19,7 @@ android {
         applicationId = "com.serch.ambilight"
         minSdk = 23
         targetSdk = 36
-        versionCode = 11
+        versionCode = 12
         versionName = appVersionName
     }
 

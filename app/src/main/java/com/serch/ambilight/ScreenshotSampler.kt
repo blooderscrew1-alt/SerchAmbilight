@@ -48,6 +48,21 @@ class ScreenshotSampler(
     var healthy: Boolean = true
         private set
 
+    /**
+     * Marca temporal de la petición en curso. El sistema puede descartar una
+     * captura sin invocar nunca el callback (`onSuccess`/`onFailure`); sin este
+     * límite, `inFlight` se quedaba en true para siempre y la captura se
+     * congelaba en silencio mientras el servicio seguía vivo y `healthy`
+     * continuaba en true.
+     */
+    @Volatile
+    private var inFlightSince = 0L
+    /** Última captura válida entregada. Sirve para detectar un sampler mudo. */
+    @Volatile
+    private var lastFrameAt = 0L
+    @Volatile
+    private var startedAt = 0L
+
     private var failures = 0
     private var announced = false
     private var lastFrameNs = 0L
@@ -75,6 +90,19 @@ class ScreenshotSampler(
     private val loop = object : Runnable {
         override fun run() {
             if (!running) return
+            val now = SystemClock.elapsedRealtime()
+            // Petición que nunca obtuvo respuesta: se descarta y se reintenta.
+            // Si además se repite, el sampler queda marcado como no sano y el
+            // servicio lo reconstruye.
+            if (inFlight && inFlightSince != 0L && now - inFlightSince > CAPTURE_TIMEOUT_MS) {
+                inFlight = false
+                inFlightSince = 0L
+                failures += 3
+                if (failures >= FAILURE_LIMIT) healthy = false
+                if (failures == FAILURE_LIMIT) {
+                    onStatus("Captura por accesibilidad sin respuesta · reintentando")
+                }
+            }
             if (active && !inFlight) capture()
             handler.postDelayed(this, INTERVAL_MS)
         }
@@ -83,10 +111,31 @@ class ScreenshotSampler(
     fun start() {
         if (running) return
         running = true
+        startedAt = SystemClock.elapsedRealtime()
+        lastFrameAt = 0L
+        inFlight = false
+        inFlightSince = 0L
+        failures = 0
+        healthy = true
+        announced = false
         handler.post(loop)
     }
 
     fun isRunning(): Boolean = running
+
+    /**
+     * ¿La captura dejó de ser fiable? A diferencia de una imagen estática en
+     * MediaProjection (que puede no generar fotogramas nuevos), aquí cada
+     * petición debería responder siempre; un sampler mudo es un fallo real.
+     */
+    fun isStale(): Boolean {
+        if (!running) return true
+        if (!healthy) return true
+        if (!active) return false
+        val now = SystemClock.elapsedRealtime()
+        val reference = if (lastFrameAt != 0L) lastFrameAt else startedAt
+        return reference != 0L && now - reference > STALE_MS
+    }
 
     /** Pausa/reactiva las capturas sin liberar el servicio de accesibilidad. */
     fun setActive(value: Boolean) {
@@ -113,15 +162,17 @@ class ScreenshotSampler(
 
     private fun capture() {
         inFlight = true
+        inFlightSince = SystemClock.elapsedRealtime()
         val sent = CaptureAccessibilityService.screenshot { bitmap ->
             if (bitmap == null) {
                 inFlight = false
+                inFlightSince = 0L
                 if (running) {
                     failures++
-                    if (failures >= 6) healthy = false
+                    if (failures >= FAILURE_LIMIT) healthy = false
                     // El primer fallo suele ser el límite de 333 ms; se avisa
                     // sólo si persiste.
-                    if (failures == 6) {
+                    if (failures == FAILURE_LIMIT) {
                         onStatus("Captura por accesibilidad no disponible · revisa el permiso")
                     }
                 }
@@ -129,6 +180,7 @@ class ScreenshotSampler(
             }
             handler.post {
                 inFlight = false
+                inFlightSince = 0L
                 if (!running) {
                     bitmap.recycle()
                     return@post
@@ -138,6 +190,7 @@ class ScreenshotSampler(
                 try {
                     sample(bitmap)
                     bitmap.recycle()
+                    lastFrameAt = SystemClock.elapsedRealtime()
                     if (!announced) {
                         announced = true
                         onStatus("Capturando por accesibilidad · ~3 FPS")
@@ -146,8 +199,8 @@ class ScreenshotSampler(
                 } catch (t: Throwable) {
                     runCatching { bitmap.recycle() }
                     failures++
-                    if (failures >= 6) healthy = false
-                    if (failures == 6) {
+                    if (failures >= FAILURE_LIMIT) healthy = false
+                    if (failures == FAILURE_LIMIT) {
                         onStatus("Error leyendo la captura: ${t.message}")
                     }
                 }
@@ -155,9 +208,10 @@ class ScreenshotSampler(
         }
         if (!sent) {
             inFlight = false
+            inFlightSince = 0L
             if (running) {
                 failures++
-                if (failures >= 6) healthy = false
+                if (failures >= FAILURE_LIMIT) healthy = false
                 if (failures == 3) {
                     onStatus("Activa el servicio de accesibilidad para la captura compat")
                 }
@@ -427,6 +481,14 @@ class ScreenshotSampler(
     companion object {
         /** Límite del sistema: una captura cada ~333 ms. Se usa un poco más. */
         private const val INTERVAL_MS = 360L
+
+        /** Petición sin callback tras este tiempo: se descarta y se reintenta. */
+        private const val CAPTURE_TIMEOUT_MS = 2_500L
+
+        /** Sin ninguna captura válida durante este tiempo: sampler no fiable. */
+        private const val STALE_MS = 8_000L
+
+        private const val FAILURE_LIMIT = 6
 
         /** Tiempo que se mantiene la ventana detectada ante escenas oscuras. */
         private const val WINDOW_HOLD_MS = 15_000L

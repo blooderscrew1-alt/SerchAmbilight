@@ -1,6 +1,6 @@
 {
-  "versionCode": 11,
-  "versionName": "1.1.8",
-  "url": "https://github.com/blooderscrew1-alt/SerchAmbilight/releases/download/v1.1.8/SerchAmbilight-v1.1.8.apk",
-  "notes": "Configuración de la tira más sencilla: inicio y dirección en lenguaje claro, resumen del recorrido, LED 0 y flecha de sentido en la calibración. Incluye el arreglo de esquina/sentido de la 1.1.7."
+  "versionCode": 12,
+  "versionName": "1.1.9",
+  "url": "https://github.com/blooderscrew1-alt/SerchAmbilight/releases/download/v1.1.9/SerchAmbilight-v1.1.9.apk",
+  "notes": "Corrige la captura que se quedaba congelada en silencio (vigilante de accesibilidad y reintento automático) y estabiliza el color con imagen quieta: brillo automático suavizado y rescate de bordes con histéresis. Evita que la tira se apague a los 5 s cuando la imagen no cambia reenviando el último fotograma."
 }

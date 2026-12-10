@@ -69,6 +69,10 @@ class ScreenSampler(
      */
     private val rescueFrac = FloatArray(4)
 
+    /** Confirmaciones consecutivas para activar o retirar el rescate de un borde. */
+    private val rescueDarkHits = IntArray(4)
+    private val rescueLiveHits = IntArray(4)
+
     var captureWidth: Int = 0
         private set
     var captureHeight: Int = 0
@@ -161,6 +165,8 @@ class ScreenSampler(
         windowHits = 0
         windowHoldUntil = 0L
         java.util.Arrays.fill(rescueFrac, 0f)
+        java.util.Arrays.fill(rescueDarkHits, 0)
+        java.util.Arrays.fill(rescueLiveHits, 0)
     }
 
     fun isRunning(): Boolean = running
@@ -440,13 +446,34 @@ class ScreenSampler(
             }
             for (e in LedEdge.values()) {
                 val idx = e.ordinal
-                if (rescueFrac[idx] > 0f && baseLum[idx] >= DARK_EDGE + 8f) {
-                    // El borde ya tiene color en su posición original.
-                    rescueFrac[idx] = 0f
+                // Retirar el rescate exige varias confirmaciones: si se hacía
+                // al primer borde claro, el ruido de una escena oscura
+                // alternaba el recorte y los LEDs cambiaban de color solos.
+                if (rescueFrac[idx] > 0f) {
+                    if (baseLum[idx] >= DARK_EDGE + 8f) {
+                        rescueLiveHits[idx]++
+                        if (rescueLiveHits[idx] >= 3) {
+                            rescueFrac[idx] = 0f
+                            rescueLiveHits[idx] = 0
+                            rescueDarkHits[idx] = 0
+                        }
+                    } else {
+                        rescueLiveHits[idx] = 0
+                    }
                 }
                 if (rescueFrac[idx] > 0f) continue
-                if (bestBase < BRIGHT_EDGE) continue
-                if (baseLum[idx] >= DARK_EDGE) continue
+                if (bestBase < BRIGHT_EDGE) {
+                    rescueDarkHits[idx] = 0
+                    continue
+                }
+                if (baseLum[idx] >= DARK_EDGE) {
+                    rescueDarkHits[idx] = 0
+                    continue
+                }
+                // Activar el rescate también necesita dos evaluaciones
+                // seguidas: un único fotograma oscuro no mueve la zona.
+                rescueDarkHits[idx]++
+                if (rescueDarkHits[idx] < 2) continue
                 var pickFrac = 0f
                 var pickLum = baseLum[idx]
                 for (frac in floatArrayOf(0.06f, 0.12f, 0.18f)) {
@@ -459,6 +486,7 @@ class ScreenSampler(
                     }
                 }
                 rescueFrac[idx] = pickFrac
+                rescueDarkHits[idx] = 0
             }
         }
 

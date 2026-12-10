@@ -8,6 +8,7 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -53,6 +54,29 @@ class AmbilightEngine(
     private var testUntil = 0L
     private var latencyQueue = ArrayDeque<IntArray>()
     private val framePending = AtomicBoolean(false)
+
+    /**
+     * Último fotograma enviado y cuándo (elapsedRealtime). Se reenvía cada
+     * pocos segundos mientras la captura está activa: el firmware apaga la
+     * tira si pasan 5 s sin tramas y una imagen estática puede no generar
+     * fotogramas nuevos en MediaProjection. Reenviar el mismo fotograma
+     * mantiene la luz sin cambiar el color.
+     */
+    @Volatile
+    private var lastSentFrame: IntArray? = null
+    @Volatile
+    private var lastSentAt = 0L
+
+    /** Ganancia del brillo automático, suavizada para no bombear en escenas fijas. */
+    private var autoGain = 1f
+
+    private val keepAliveTask = object : Runnable {
+        override fun run() {
+            if (!running) return
+            keepAliveTick()
+            handler.postDelayed(this, KEEPALIVE_INTERVAL_MS)
+        }
+    }
 
     /**
      * Se pone a false cuando la IP guardada responde con otro ID de ESP32.
@@ -113,7 +137,7 @@ class AmbilightEngine(
     fun isCaptureStale(): Boolean {
         if (!running || effect != Effects.SCREEN) return false
         val shot = screenshotSampler
-        if (shot != null) return !shot.isRunning() || !shot.healthy
+        if (shot != null) return shot.isStale()
         val s = sampler ?: return false
         return !s.isDisplayAlive()
     }
@@ -138,6 +162,8 @@ class AmbilightEngine(
             RuntimeState.power = false
             RuntimeState.capturing = false
             RuntimeState.captureFps = 0
+            lastSentFrame = null
+            lastSentAt = 0L
             sendCommandChecked("SCREEN_STOP")
             sendCommandChecked("SET_POWER false")
             onStatus("Captura congelada · recuperando")
@@ -160,6 +186,7 @@ class AmbilightEngine(
                 running = true
                 paused = false
                 effect = Effects.sanitize(cfg.effect)
+                startKeepAlive()
                 // En modo pantalla aún no hay fotogramas: encender la tira
                 // mostraría el último contenido o un color viejo. Se queda
                 // apagada hasta que exista una captura real.
@@ -231,6 +258,7 @@ class AmbilightEngine(
                 paused = false
                 RuntimeState.captureSuppressed = false
                 effect = Effects.sanitize(cfg.effect)
+                startKeepAlive()
                 RuntimeState.serviceRunning = true
                 // La captura sólo queda activa si el efecto es SCREEN; si el
                 // usuario tenía un efecto del firmware, startSampling no se
@@ -380,6 +408,8 @@ class AmbilightEngine(
                 }
             } else {
                 screenshotSampler?.setActive(false)
+                lastSentFrame = null
+                lastSentAt = 0L
                 sendCommandChecked("SET_POWER false")
             }
             onStatus(if (on) "Luces encendidas" else "Luces apagadas")
@@ -562,6 +592,8 @@ class AmbilightEngine(
             power = false
             RuntimeState.power = false
             RuntimeState.captureFps = 0
+            lastSentFrame = null
+            lastSentAt = 0L
         }
     }
 
@@ -625,6 +657,8 @@ class AmbilightEngine(
             RuntimeState.capturing = false
             RuntimeState.paused = false
             RuntimeState.captureFps = 0
+            lastSentFrame = null
+            lastSentAt = 0L
             releaseProjection()
             onStatus("Captura detenida · pulsa INICIAR para reanudar")
         }
@@ -798,6 +832,7 @@ class AmbilightEngine(
         testRestore?.let { handler.removeCallbacks(it) }
         testRestore = null
         testUntil = 0L
+        stopKeepAlive()
         sendCommandChecked("SCREEN_STOP")
         sendCommandChecked("SET_POWER false")
         releaseProjection()
@@ -832,6 +867,8 @@ class AmbilightEngine(
         power = false
         RuntimeState.power = false
         RuntimeState.capturing = false
+        lastSentFrame = null
+        lastSentAt = 0L
         sendCommandChecked("SCREEN_STOP")
         onStatus("Captura detenida por el sistema")
         onCaptureStopped()
@@ -897,6 +934,8 @@ class AmbilightEngine(
                         screenOverlay.hide()
                         power = false
                         RuntimeState.power = false
+                        lastSentFrame = null
+                        lastSentAt = 0L
                         RuntimeState.capturing = false
                         RuntimeState.captureFps = 0
                         onStatus("ESP32 distinto en $ip · vuelve a vincularlo")
@@ -930,8 +969,38 @@ class AmbilightEngine(
         controller.sendCommand(command)
     }
 
-    private fun sendFrameChecked(colors: IntArray) {
-        if (bindingVerified) controller.sendFrame(colors)
+    private fun sendFrameChecked(colors: IntArray): Boolean {
+        if (!bindingVerified) return false
+        controller.sendFrame(colors)
+        return true
+    }
+
+    private fun startKeepAlive() {
+        handler.removeCallbacks(keepAliveTask)
+        handler.postDelayed(keepAliveTask, KEEPALIVE_INTERVAL_MS)
+    }
+
+    private fun stopKeepAlive() {
+        handler.removeCallbacks(keepAliveTask)
+        lastSentFrame = null
+        lastSentAt = 0L
+    }
+
+    /**
+     * Reenvía el último fotograma si hace tiempo que no sale ninguno. Evita
+     * que el firmware apague la tira a los 5 s cuando la imagen está quieta y
+     * MediaProjection no entrega fotogramas nuevos. No altera el color: manda
+     * exactamente lo último que se mostró.
+     */
+    private fun keepAliveTick() {
+        if (effect != Effects.SCREEN || !power || paused) return
+        if (!RuntimeState.capturing || !bindingVerified) return
+        val wall = System.currentTimeMillis()
+        if (wall < testUntil || wall < greetingUntil) return
+        val frame = lastSentFrame ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (lastSentAt != 0L && now - lastSentAt < KEEPALIVE_MS) return
+        if (sendFrameChecked(frame)) lastSentAt = now
     }
 
     private fun syncRuntime(cfg: AmbilightConfig) {
@@ -1015,6 +1084,8 @@ class AmbilightEngine(
                     )
                 }
                 RuntimeState.lastFrame = null
+                lastSentFrame = null
+                lastSentAt = 0L
             }
         }
     }
@@ -1110,6 +1181,8 @@ class AmbilightEngine(
         screenshotSampler?.setActive(false)
         screenOverlay.hide()
         if (sampler != null || screenshotSampler != null) RuntimeState.capturing = false
+        lastSentFrame = null
+        lastSentAt = 0L
     }
 
     private fun stopSampling() {
@@ -1145,6 +1218,7 @@ class AmbilightEngine(
             power = true
             RuntimeState.power = true
             RuntimeState.capturing = true
+            startKeepAlive()
             sendCommandChecked("SET_POWER true")
             return
         }
@@ -1173,6 +1247,7 @@ class AmbilightEngine(
         RuntimeState.power = true
         RuntimeState.capturing = true
         RuntimeState.captureFps = 0
+        startKeepAlive()
         sendCommandChecked("SCREEN_START")
         sendCommandChecked("SET_POWER true")
         syncRuntime(cfg)
@@ -1196,10 +1271,13 @@ class AmbilightEngine(
         // así que se copia antes de cruzar de hilo.
         if (!framePending.compareAndSet(false, true)) return
         val frame = raw.copyOf()
-        handler.post {
+        val posted = handler.post {
             framePending.set(false)
             processFrame(frame)
         }
+        // Si el hilo del motor ya no acepta trabajo, no dejar el flag armado:
+        // todos los fotogramas siguientes se descartarían en silencio.
+        if (!posted) framePending.set(false)
     }
 
     private fun processFrame(raw: IntArray) {
@@ -1217,7 +1295,10 @@ class AmbilightEngine(
         // haya empezado a entregar negro.
         watchForBlackFrame(raw, cfg)
         val toSend = applyLatency(adjusted, cfg) ?: return
-        sendFrameChecked(toSend)
+        if (sendFrameChecked(toSend)) {
+            lastSentFrame = toSend
+            lastSentAt = SystemClock.elapsedRealtime()
+        }
         countFrame()
     }
 
@@ -1362,8 +1443,19 @@ class AmbilightEngine(
                 lum += (((c ushr 16) and 0xFF) * 77 + ((c ushr 8) and 0xFF) * 151 + (c and 0xFF) * 28) shr 8
             }
             val avg = (lum / n).toFloat()
-            if (avg < 110f) {
-                val boost = 1f + 0.45f * (1f - avg / 110f)
+            // Ganancia objetivo con zona muerta. Antes se recalculaba el
+            // factor en cada fotograma a partir de la media: en escenas
+            // oscuras el ruido de compresión hacía que el brillo subiera y
+            // bajara aunque la imagen estuviera quieta. Ahora se persigue el
+            // objetivo con paso corto y sin saltos.
+            val target = if (avg < AUTO_BRIGHT_LIMIT) {
+                1f + 0.45f * (1f - avg / AUTO_BRIGHT_LIMIT)
+            } else {
+                1f
+            }
+            autoGain += (target - autoGain) * AUTO_BRIGHT_STEP
+            val boost = autoGain
+            if (boost > 1.005f) {
                 for (i in 0 until n) {
                     val c = out[i]
                     val r = (((c ushr 16) and 0xFF) * boost).toInt().coerceIn(0, 255)
@@ -1372,6 +1464,8 @@ class AmbilightEngine(
                     out[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                 }
             }
+        } else {
+            autoGain = 1f
         }
         return out
     }
@@ -1461,5 +1555,20 @@ class AmbilightEngine(
 
         /** Evita repetir el saludo si encendido y desbloqueo llegan seguidos. */
         private const val GREETING_COOLDOWN_MS = 10_000L
+
+        /** Cada cuánto se comprueba si hace falta reenviar el último fotograma. */
+        private const val KEEPALIVE_INTERVAL_MS = 1_000L
+
+        /**
+         * Silencio máximo entre tramas antes de repetir la última. El firmware
+         * apaga la tira a los 5 s sin paquetes; 1.8 s deja margen de sobra.
+         */
+        private const val KEEPALIVE_MS = 1_800L
+
+        /** Luminancia media por debajo de la cual se aplica el refuerzo. */
+        private const val AUTO_BRIGHT_LIMIT = 110f
+
+        /** Fracción del ajuste de brillo automático aplicada por fotograma. */
+        private const val AUTO_BRIGHT_STEP = 0.06f
     }
 }

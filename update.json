@@ -1,6 +1,6 @@
 {
-  "versionCode": 9,
-  "versionName": "1.1.6",
+  "versionCode": 10,
+  "versionName": "1.1.7",
   "url": "https://github.com/blooderscrew1-alt/SerchAmbilight/releases/latest/download/ambilight.apk",
-  "notes": "Emparejamiento por ID/nombre del ESP32, aviso de actualizaciones desde GitHub y correcciones de mapeo."
+  "notes": "Corrección: la esquina inicial y el sentido de la tira ahora se aplican correctamente al mapeo."
 }

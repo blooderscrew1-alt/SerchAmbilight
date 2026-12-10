@@ -76,24 +76,25 @@ class LedMapper(config: AmbilightConfig) {
             cfg.startCorner.coerceIn(0, 3)
         } else {
             when (cfg.startCorner) {
-                1 -> 3
-                2 -> 2
-                3 -> 1
-                else -> 0
+                1 -> 3 // TR
+                2 -> 2 // BR
+                3 -> 1 // BL
+                else -> 0 // TL
             }
         }
 
-        // Una instalación puede ocupar sólo una orilla (o dos contiguas). Si
-        // el lado que toca la esquina no tiene LEDs, avanzar por el recorrido
-        // hasta el primero que sí los tiene. Sumar ciegamente los lados previos
-        // y aplicar módulo hacía que todas las esquinas dieran el mismo LED 0
-        // en ese caso: la corrección de posición parecía no hacer nada.
-        var offset = 0
-        for (step in 0 until 4) {
-            if (counts[side] > 0) break
-            offset += counts[side]
+        // Si el lado de la esquina elegida no tiene LEDs (instalación parcial),
+        // avanzar por el recorrido hasta el primero que sí tenga.
+        var guard = 0
+        while (guard < 4 && counts[side] == 0) {
             side = (side + 1) % 4
+            guard++
         }
+
+        // Desplazamiento real dentro de la lista: suma de LEDs de todos los
+        // lados que van antes del lado de inicio en el orden de recorrido.
+        var offset = 0
+        for (i in 0 until side) offset += counts[i]
 
         val n = list.size
         val o = ((offset % n) + n) % n

@@ -1,6 +1,6 @@
 {
-  "versionCode": 10,
-  "versionName": "1.1.7",
-  "url": "https://github.com/blooderscrew1-alt/SerchAmbilight/releases/download/v1.1.7/SerchAmbilight-v1.1.7.apk",
-  "notes": "Corrección: la esquina inicial y el sentido de la tira ahora se aplican correctamente al mapeo. El APK ahora incluye la versión en el nombre."
+  "versionCode": 11,
+  "versionName": "1.1.8",
+  "url": "https://github.com/blooderscrew1-alt/SerchAmbilight/releases/download/v1.1.8/SerchAmbilight-v1.1.8.apk",
+  "notes": "Configuración de la tira más sencilla: inicio y dirección en lenguaje claro, resumen del recorrido, LED 0 y flecha de sentido en la calibración. Incluye el arreglo de esquina/sentido de la 1.1.7."
 }

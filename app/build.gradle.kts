@@ -4,7 +4,7 @@ plugins {
 
 // Nombre usado tanto en el manifest como en el archivo APK generado, para
 // identificar siempre la versión instalable sin abrirla.
-val appVersionName = "1.1.7"
+val appVersionName = "1.1.8"
 val appApkName = "SerchAmbilight-v$appVersionName.apk"
 
 android {
@@ -19,7 +19,7 @@ android {
         applicationId = "com.serch.ambilight"
         minSdk = 23
         targetSdk = 36
-        versionCode = 10
+        versionCode = 11
         versionName = appVersionName
     }
 
@@ -66,6 +66,16 @@ tasks.register("versionedApk") {
         )
         destinations.forEach { dir ->
             dir.mkdirs()
+            // Deja sólo el APK de la versión actual; las anteriores ya están
+            // publicadas en GitHub y así la carpeta no se llena de archivos.
+            dir.listFiles()
+                ?.filter {
+                    it.isFile &&
+                        it.name.startsWith("SerchAmbilight-v") &&
+                        it.name.endsWith(".apk") &&
+                        it.name != appApkName
+                }
+                ?.forEach { it.delete() }
             src.copyTo(File(dir, appApkName), overwrite = true)
         }
     }

@@ -113,7 +113,7 @@ El APK de release no está firmado con una clave de producción. Añade tu `sign
 ### Pestaña Configuración
 
 - IP y puerto UDP del ESP32.
-- Contadores de LEDs por lado, esquina inicial, sentido y corrección de orden de color.
+- Contadores de LEDs por lado, **Inicio** (esquina del primer LED), **Dirección** (hacia dónde sale la tira) y corrección de orden de color. Un resumen en texto indica el recorrido, por ejemplo «La tira empieza en Inf. der. y sigue ↑ arriba (por derecha)».
 - Gamma, saturación, suavizado, FPS, calidad, barras negras, ganancias RGB, refuerzo de escenas oscuras y retardo. La calidad de muestreo se aplica al iniciar la próxima captura. La detección de barras sólo recorta bandas realmente negras, para no confundir escenas oscuras con letterbox.
 - Autoarranque, inicio silencioso, apagado con la pantalla, mando web y su puerto. El autoarranque sólo pide captura si el efecto guardado es **Pantalla**; con un efecto del ESP32 arranca directamente en ese efecto.
 - Accesos a accesibilidad, batería y superposición.
@@ -123,8 +123,8 @@ El APK de release no está firmado con una clave de producción. Añade tu `sign
 Abre **Calibrar LEDs**. El punto blanco recorre la tira en el mismo orden en que la app envía los LEDs.
 
 - Ajusta **Arriba / Derecha / Abajo / Izquierda** hasta que el punto coincida con la instalación física. Si el total supera 1500 LEDs, el control se detiene en el máximo permitido.
-- Cambia **Esquina** y **Sentido** si el recorrido empieza en otro sitio.
-- Usa **Patrón de instalación**: rojo = izquierda, verde = arriba/abajo, azul = derecha. El patrón se reenvía cada segundo para que el ESP32 no lo apague por inactividad.
+- Cambia **Inicio** y **Dirección** si el recorrido empieza en otro sitio. La vista previa marca el LED 0 con un aro y dibuja una flecha con el sentido real, y el patrón de instalación se muestra al abrir la calibración.
+- Usa **Patrón de instalación**: rojo = izquierda, verde = arriba/abajo, azul = derecha; el LED 0 va en blanco y el degradado avanza en el orden físico. El patrón se reenvía cada segundo para que el ESP32 no lo apague por inactividad.
 - Si el rojo y el verde salen intercambiados, cambia la **corrección de color**. Déjala en `RGB` para una WS2812B estándar: el firmware ya aplica `COLOR_ORDER GRB`.
 
 ### Mando web

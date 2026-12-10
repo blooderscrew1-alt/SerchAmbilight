@@ -62,6 +62,8 @@ class MainActivity : Activity() {
     private var totalLedsText: TextView? = null
     private var cornerButton: TextView? = null
     private var orderButton: TextView? = null
+    private var directionButton: TextView? = null
+    private var installSummary: TextView? = null
     private val ledSliders = ArrayList<SliderRow>()
     private var syncingLeds = false
     private var effectsGrid: LinearLayout? = null
@@ -157,6 +159,9 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         config = ConfigBus.config
+        // Al volver de la calibración la configuración puede haber cambiado:
+        // refresca el resumen de inicio/dirección sin reconstruir la pestaña.
+        refreshInstallLabels()
         UpdateChecker.maybeCheck(this)
         refreshStats()
     }
@@ -334,6 +339,8 @@ class MainActivity : Activity() {
         totalLedsText = null
         cornerButton = null
         orderButton = null
+        directionButton = null
+        installSummary = null
         effectsGrid = null
         colorRow = null
         qualityRow = null
@@ -842,18 +849,18 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(10), 0, 0)
         }
-        val cb = ghostButton("Esquina: ${Labels.corners[config.startCorner]}", {
+        val cb = ghostButton("Inicio: ${Labels.corners[config.startCorner]}", {
             config = config.copy(startCorner = (config.startCorner + 1) % 4)
             store.save(config)
-            cornerButton?.text = "Esquina: ${Labels.corners[config.startCorner]}"
+            refreshInstallLabels()
             if (RuntimeState.serviceRunning) AmbilightService.reload(this)
         })
-        val ob = ghostButton("Corrección: ${config.colorOrder}", {
+        val ob = ghostButton("Corrección color: ${config.colorOrder}", {
             val idx = ConfigStore.COLOR_ORDERS.indexOf(config.colorOrder)
             val next = ConfigStore.COLOR_ORDERS[(idx + 1) % ConfigStore.COLOR_ORDERS.size]
             config = config.copy(colorOrder = next)
             store.save(config)
-            orderButton?.text = "Corrección: $next"
+            orderButton?.text = "Corrección color: $next"
             if (RuntimeState.serviceRunning) AmbilightService.reload(this)
         })
         cornerButton = cb
@@ -861,32 +868,39 @@ class MainActivity : Activity() {
         row.addView(cb, weight(1f, 4))
         row.addView(ob, weight(1f, 4))
         card.addView(row)
-        card.addView(
-            labelText(
-                "Deja RGB si tu tira es WS2812B estándar: el firmware ya aplica " +
-                    "COLOR_ORDER GRB. Si el rojo y el verde salen intercambiados, " +
-                    "prueba GRB.",
-                10.5f, Palette.DIM, false
-            ).apply { setPadding(dp(2), dp(8), dp(2), 0) }
-        )
 
-        val dir = toggleRow("Sentido horario", config.clockwise) { value ->
-            config = config.copy(clockwise = value)
+        card.addView(ghostButton("Dirección: ${Labels.directionFor(config.startCorner, config.clockwise)}", {
+            config = config.copy(clockwise = !config.clockwise)
             store.save(config)
+            refreshInstallLabels()
             if (RuntimeState.serviceRunning) AmbilightService.reload(this)
-        }
-        card.addView(dir.root, LinearLayout.LayoutParams(
+        }).apply { directionButton = this },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) })
+
+        installSummary = labelText("", 12f, Palette.ACCENT, true)
+        card.addView(installSummary, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(8) })
+        ).apply { topMargin = dp(10) })
+
         card.addView(
             labelText(
-                "Esquina y sentido se aplican al modo Pantalla. Con una tira en una " +
-                    "sola orilla, el sentido decide qué extremo es el LED 0. Usa " +
-                    "Calibración → INSTALACIÓN: el LED 0 se marca en blanco y el " +
-                    "degradado muestra el orden real.",
+                "Pulsa 'Inicio' hasta la esquina donde empieza el primer LED físico " +
+                    "(visto desde el frente del televisor). Pulsa 'Dirección' para indicar " +
+                    "hacia dónde sale la tira desde esa esquina. Usa Calibración: el LED 0 " +
+                    "se ve blanco y la flecha muestra el recorrido.",
                 10f, Palette.DIM, false
-            ).apply { setPadding(dp(2), dp(6), dp(2), 0) }
+            ).apply { setPadding(dp(2), dp(8), dp(2), 0) }
+        )
+        card.addView(
+            labelText(
+                "Corrección color: déjala en RGB si es WS2812B (el firmware ya usa GRB). " +
+                    "Si rojo/verde salen cambiados, prueba GRB.",
+                10f, Palette.DIM, false
+            ).apply { setPadding(dp(2), dp(4), dp(2), 0) }
         )
 
         card.addView(ghostButton("Abrir calibración en vivo", { openCalibration() }),
@@ -894,7 +908,16 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) })
+        refreshInstallLabels()
         return card
+    }
+
+    private fun refreshInstallLabels() {
+        cornerButton?.text = "Inicio: ${Labels.corners[config.startCorner]}"
+        directionButton?.text =
+            "Dirección: ${Labels.directionFor(config.startCorner, config.clockwise)}"
+        installSummary?.text = "La tira empieza en ${Labels.corners[config.startCorner]}" +
+            " y sigue ${Labels.directionFor(config.startCorner, config.clockwise)}"
     }
 
     private fun ledSlider(label: String, value: Int, onChange: (Int) -> Unit): SliderRow {

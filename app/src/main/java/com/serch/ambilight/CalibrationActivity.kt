@@ -33,6 +33,8 @@ class CalibrationActivity : Activity() {
     private var totalText: TextView? = null
     private var cornerButton: TextView? = null
     private var orderButton: TextView? = null
+    private var directionButton: TextView? = null
+    private var installSummary: TextView? = null
     private var singleSlider: SliderRow? = null
     private var singleValue: TextView? = null
 
@@ -93,6 +95,10 @@ class CalibrationActivity : Activity() {
         setContentView(buildRoot())
         installBackHandler()
         main.post(tick)
+        // Muestra el patrón de instalación desde el principio: el LED 0 en
+        // blanco y el degradado permiten ver el inicio y el sentido reales sin
+        // que el usuario tenga que buscar el botón.
+        sendPattern("INSTALL", quiet = true)
     }
 
     override fun onDestroy() {
@@ -164,6 +170,7 @@ class CalibrationActivity : Activity() {
         }
         val pv = AmbilightPreviewView(this).apply {
             showIndices = true
+            showStartMarker = true
         }
         preview = pv
         previewBox.addView(
@@ -292,11 +299,11 @@ class CalibrationActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(10), 0, 0)
         }
-        cornerButton = ghostButton("Esquina: ${Labels.corners[config.startCorner]}", {
+        cornerButton = ghostButton("Inicio: ${Labels.corners[config.startCorner]}", {
             config = config.copy(startCorner = (config.startCorner + 1) % 4)
             refreshLabels()
         })
-        orderButton = ghostButton("Corrección: ${config.colorOrder}", {
+        orderButton = ghostButton("Corrección color: ${config.colorOrder}", {
             val idx = ConfigStore.COLOR_ORDERS.indexOf(config.colorOrder)
             config = config.copy(
                 colorOrder = ConfigStore.COLOR_ORDERS[(idx + 1) % ConfigStore.COLOR_ORDERS.size]
@@ -307,14 +314,30 @@ class CalibrationActivity : Activity() {
         row.addView(orderButton, weight(1f, 3))
         card.addView(row)
 
-        val dir = toggleRow("Sentido horario", config.clockwise) { value ->
-            config = config.copy(clockwise = value)
-            refreshLabels()
-        }
-        card.addView(dir.root, LinearLayout.LayoutParams(
+        directionButton = ghostButton(
+            "Dirección: ${Labels.directionFor(config.startCorner, config.clockwise)}",
+            {
+                config = config.copy(clockwise = !config.clockwise)
+                refreshLabels()
+            }
+        )
+        card.addView(directionButton, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(8) })
+        installSummary = labelText("", 12f, Palette.ACCENT, true)
+        card.addView(installSummary, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(10) })
+        card.addView(
+            labelText(
+                "Ajusta 'Inicio' y 'Dirección' hasta que el LED 0 (blanco) quede en el " +
+                    "extremo real de la tira (visto desde el frente) y el degradado avance " +
+                    "hacia el otro extremo.",
+                10f, Palette.DIM, false
+            ).apply { setPadding(dp(2), dp(6), dp(2), 0) }
+        )
 
         card.addView(
             ghostButton("Aplicar instalación a la tira", { sendPattern("INSTALL") }),
@@ -463,8 +486,12 @@ class CalibrationActivity : Activity() {
 
     private fun refreshLabels() {
         totalText?.text = "Total: ${config.totalLeds} LEDs"
-        cornerButton?.text = "Esquina: ${Labels.corners[config.startCorner]}"
-        orderButton?.text = "Corrección: ${config.colorOrder}"
+        cornerButton?.text = "Inicio: ${Labels.corners[config.startCorner]}"
+        directionButton?.text =
+            "Dirección: ${Labels.directionFor(config.startCorner, config.clockwise)}"
+        installSummary?.text = "La tira empieza en ${Labels.corners[config.startCorner]}" +
+            " y sigue ${Labels.directionFor(config.startCorner, config.clockwise)}"
+        orderButton?.text = "Corrección color: ${config.colorOrder}"
         singleValue?.text = singleIndex.toString()
         slotsKey = ""
     }

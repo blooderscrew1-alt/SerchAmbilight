@@ -437,6 +437,17 @@ object Labels {
     val corners = listOf("Sup. izq.", "Sup. der.", "Inf. der.", "Inf. izq.")
     val directions = listOf("Horario", "Antihorario")
     val qualities = listOf("Bajo", "Medio", "Alto")
+
+    /**
+     * Descripción humana de hacia dónde sale la tira desde la esquina elegida.
+     * Evita que el usuario tenga que traducir "horario/antihorario".
+     */
+    fun directionFor(corner: Int, clockwise: Boolean): String = when (corner.coerceIn(0, 3)) {
+        0 -> if (clockwise) "→ derecha (por arriba)" else "↓ abajo (por izq.)"
+        1 -> if (clockwise) "↓ abajo (por derecha)" else "← izquierda (por arriba)"
+        2 -> if (clockwise) "← izquierda (por abajo)" else "↑ arriba (por derecha)"
+        else -> if (clockwise) "↑ arriba (por izq.)" else "→ derecha (por abajo)"
+    }
     val colors = listOf(
         0xFFFFFFFF.toInt(),
         0xFFFF4D4D.toInt(),

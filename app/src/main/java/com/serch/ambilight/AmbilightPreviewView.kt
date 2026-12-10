@@ -9,7 +9,10 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.util.AttributeSet
 import android.view.View
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.min
+import kotlin.math.sin
 
 /**
  * Vista esquemática de la TV con los LEDs del perímetro. Se usa como vista
@@ -25,6 +28,8 @@ class AmbilightPreviewView @JvmOverloads constructor(
     private var highlight = -1
 
     var showIndices: Boolean = false
+    /** Marca el LED 0 y dibuja una flecha con el sentido de recorrido. */
+    var showStartMarker: Boolean = false
     var accent: Int = Palette.ACCENT
 
     private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -51,6 +56,12 @@ class AmbilightPreviewView @JvmOverloads constructor(
         style = Paint.Style.STROKE
         strokeWidth = context.dp(2f).toFloat()
         color = Color.WHITE
+    }
+    private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = context.dp(2f).toFloat()
+        strokeCap = Paint.Cap.ROUND
+        color = Palette.ACCENT
     }
 
     private val screenRect = RectF()
@@ -161,6 +172,37 @@ class AmbilightPreviewView @JvmOverloads constructor(
             canvas.drawCircle(x, y, radius + dp(4f), ringPaint)
             ringPaint.color = accent
             canvas.drawCircle(x, y, radius + dp(7f), ringPaint)
+        }
+
+        // LED 0 y flecha de recorrido: sin esto, cambiar de esquina o de
+        // sentido sólo se notaba en la tira física y era fácil equivocarse.
+        if (showStartMarker) {
+            val first = slots[0]
+            val fx = screenRect.left + first.x * screenRect.width()
+            val fy = screenRect.top + first.y * screenRect.height()
+            ringPaint.color = Color.WHITE
+            canvas.drawCircle(fx, fy, radius + dp(5f), ringPaint)
+            ringPaint.color = accent
+            canvas.drawCircle(fx, fy, radius + dp(8f), ringPaint)
+            if (n > 1) {
+                val ahead = slots[minOf(n - 1, maxOf(1, n / 24))]
+                val tx = screenRect.left + ahead.x * screenRect.width()
+                val ty = screenRect.top + ahead.y * screenRect.height()
+                arrowPaint.color = accent
+                canvas.drawLine(fx, fy, tx, ty, arrowPaint)
+                val angle = atan2(ty - fy, tx - fx)
+                val head = dp(6f)
+                canvas.drawLine(
+                    tx, ty,
+                    tx - head * cos(angle - 0.6f), ty - head * sin(angle - 0.6f),
+                    arrowPaint
+                )
+                canvas.drawLine(
+                    tx, ty,
+                    tx - head * cos(angle + 0.6f), ty - head * sin(angle + 0.6f),
+                    arrowPaint
+                )
+            }
         }
     }
 

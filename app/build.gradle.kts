@@ -19,7 +19,7 @@ android {
         applicationId = "com.serch.ambilight"
         minSdk = 23
         targetSdk = 36
-        versionCode = 12
+        versionCode = 13
         versionName = appVersionName
     }
 

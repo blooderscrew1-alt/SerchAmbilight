@@ -103,6 +103,11 @@ class ScreenshotSampler(
                     onStatus("Captura por accesibilidad sin respuesta · reintentando")
                 }
             }
+            // Sin ninguna captura válida durante este tiempo: el sampler se marca
+            // como no fiable para que AmbilightEngine lo reconstruya.
+            if (lastFrameAt != 0L && now - lastFrameAt > STALE_MS) {
+                healthy = false
+            }
             if (active && !inFlight) capture()
             handler.postDelayed(this, INTERVAL_MS)
         }

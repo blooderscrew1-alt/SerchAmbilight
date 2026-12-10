@@ -1447,7 +1447,9 @@ class AmbilightEngine(
             // factor en cada fotograma a partir de la media: en escenas
             // oscuras el ruido de compresión hacía que el brillo subiera y
             // bajara aunque la imagen estuviera quieta. Ahora se persigue el
-            // objetivo con paso corto y sin saltos.
+            // objetivo con paso corto y sin saltos. AUTO_BRIGHT_STEP reducido
+            // para suavizar la respuesta con imagen estática (pasado de
+            // 0.06f a 0.04f).
             val target = if (avg < AUTO_BRIGHT_LIMIT) {
                 1f + 0.45f * (1f - avg / AUTO_BRIGHT_LIMIT)
             } else {
@@ -1566,9 +1568,9 @@ class AmbilightEngine(
         private const val KEEPALIVE_MS = 1_800L
 
         /** Luminancia media por debajo de la cual se aplica el refuerzo. */
-        private const val AUTO_BRIGHT_LIMIT = 110f
+        private const val AUTO_BRIGHT_LIMIT = 120f
 
         /** Fracción del ajuste de brillo automático aplicada por fotograma. */
-        private const val AUTO_BRIGHT_STEP = 0.06f
+        private const val AUTO_BRIGHT_STEP = 0.04f
     }
 }

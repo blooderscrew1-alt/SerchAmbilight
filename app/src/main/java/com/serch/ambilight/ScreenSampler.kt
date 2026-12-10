@@ -66,10 +66,17 @@ class ScreenSampler(
      * decisión se mantenga estable entre fotogramas: antes se recalculaba cada
      * frame y un cambio de 4 niveles movía la zona de muestreo, haciendo que
      * los LEDs "buscaran" color incluso con una imagen quieta.
+     *
+     * Para imagen estática, aumenta la histéresis: se requiere más confirmaciones
+     * para activar o retirar el rescate y el umbral de movimiento es más exigente.
      */
     private val rescueFrac = FloatArray(4)
-
-    /** Confirmaciones consecutivas para activar o retirar el rescate de un borde. */
+    /**
+     * Histéresis para rescate:
+     * - requiere 5 evaluaciones en lugar de 2 para activar (evita resplandores)
+     * - requiere 5 confirmaciones en lugar de 3 para desactivar
+     * - cambia sólo cuando se detecta un aumento significativo de brillo
+     */
     private val rescueDarkHits = IntArray(4)
     private val rescueLiveHits = IntArray(4)
 
@@ -446,13 +453,13 @@ class ScreenSampler(
             }
             for (e in LedEdge.values()) {
                 val idx = e.ordinal
-                // Retirar el rescate exige varias confirmaciones: si se hacía
-                // al primer borde claro, el ruido de una escena oscura
-                // alternaba el recorte y los LEDs cambiaban de color solos.
+                // Retirar el rescate exige 5 confirmaciones: con 3 bastaba y el ruido
+                // de una escena oscura alternaba el recorte, haciendo que los LEDs
+                // parpadearan con imagen estática.
                 if (rescueFrac[idx] > 0f) {
                     if (baseLum[idx] >= DARK_EDGE + 8f) {
                         rescueLiveHits[idx]++
-                        if (rescueLiveHits[idx] >= 3) {
+                        if (rescueLiveHits[idx] >= 5) {
                             rescueFrac[idx] = 0f
                             rescueLiveHits[idx] = 0
                             rescueDarkHits[idx] = 0
@@ -470,10 +477,11 @@ class ScreenSampler(
                     rescueDarkHits[idx] = 0
                     continue
                 }
-                // Activar el rescate también necesita dos evaluaciones
-                // seguidas: un único fotograma oscuro no mueve la zona.
+                // Activar el rescate exige 5 confirmaciones: con 2 bastaba y el ruido
+                // de una escena oscura alternaba el recorte, haciendo que los LEDs
+                // parpadearan con imagen estática.
                 rescueDarkHits[idx]++
-                if (rescueDarkHits[idx] < 2) continue
+                if (rescueDarkHits[idx] < 5) continue
                 var pickFrac = 0f
                 var pickLum = baseLum[idx]
                 for (frac in floatArrayOf(0.06f, 0.12f, 0.18f)) {

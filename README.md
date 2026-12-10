@@ -46,20 +46,21 @@ sdk.dir=C\:\\Users\\<usuario>\\AppData\\Local\\Android\\Sdk
 
 ```bat
 cd /d "D:\descargas\code AI\SerchAmbilight"
-gradlew.bat assembleDebug
+gradlew.bat exportApk
 ```
 
-Salida:
+`exportApk` compila el APK y deja una copia versionada en `apk/`. Salida:
 
 ```
-app\build\outputs\apk\debug\app-debug.apk
+app\build\outputs\apk\debug\SerchAmbilight-v<versionName>.apk
+apk\SerchAmbilight-v<versionName>.apk
 ```
 
 ### Instalar en el TV Box
 
 ```bat
 adb connect <IP_DEL_TV_BOX>:5555
-adb install -r "app\build\outputs\apk\debug\app-debug.apk"
+adb install -r "app\build\outputs\apk\debug\SerchAmbilight-v<versionName>.apk"
 ```
 
 Si el TV Box no tiene depuración ADB, copia el APK por USB y ábrelo con un explorador de archivos.
@@ -328,7 +329,7 @@ Uso personal. Ajusta y comparte libremente; el firmware `esp32/sketch_oct22a.ino
 
 Repositorio público: `https://github.com/blooderscrew1-alt/SerchAmbilight`
 
-- `apk/ambilight.apk`: APK de depuración listo para instalar (también se publica como asset de cada release).
+- `apk/SerchAmbilight-v<versionName>.apk`: APK de depuración listo para instalar, con nombre y versión (también se publica como asset de cada release).
 - `esp32/sketch_oct22a.ino`: firmware del ESP32-C3. Si lo editas en tu PC, ejecuta `scripts/sync-esp32.ps1` antes de hacer commit.
 - `update.json`: versión actual y enlace directo al APK. La app lo consulta al iniciar, al abrir la pestaña principal y como máximo cada 6 horas.
 
@@ -336,15 +337,15 @@ Cuando hay una versión nueva, la app muestra una notificación y una franja nar
 
 ### Publicar una actualización
 
-1. Subir `versionCode` y `versionName` en `app/build.gradle.kts`.
-2. `gradlew.bat assembleDebug --no-daemon --console=plain`
-3. Copiar `app\build\outputs\apk\debug\app-debug.apk` a `apk\ambilight.apk`.
-4. Actualizar `update.json` (mismo `versionCode` y `versionName`; `url` apunta a `.../releases/latest/download/ambilight.apk`).
+1. Subir `versionCode` y `versionName` en `app/build.gradle.kts`. El nombre del APK se deriva solo (`SerchAmbilight-v<versionName>.apk`).
+2. `gradlew.bat exportApk --no-daemon --console=plain` (compila y copia a `apk/`).
+3. Verificar `apk\SerchAmbilight-vX.Y.Z.apk`.
+4. Actualizar `update.json` (mismo `versionCode` y `versionName`; `url` apunta al asset de esa versión: `.../releases/download/vX.Y.Z/SerchAmbilight-vX.Y.Z.apk`).
 5. `git add -A && git commit -m "vX.Y.Z" && git push`
-6. Crear el release con el APK:
+6. Crear el release con el APK versionado:
 
 ```bat
-gh release create vX.Y.Z apk\ambilight.apk --title "vX.Y.Z" --notes "Cambios..."
+gh release create vX.Y.Z apk\SerchAmbilight-vX.Y.Z.apk --title "vX.Y.Z" --notes "Cambios..."
 ```
 
-El enlace `releases/latest/download/ambilight.apk` siempre apunta al APK del último release.
+Cada release publica el APK con la versión en el nombre; `update.json` apunta al archivo exacto de esa versión.

@@ -3,7 +3,7 @@
 Plan de pruebas para validar la app en hardware real. El APK compila y pasa lint,
 pero nada de esto se ha podido probar sin un dispositivo conectado.
 
-- APK: `app\build\outputs\apk\debug\app-debug.apk`
+- APK: `app\build\outputs\apk\debug\SerchAmbilight-v<versionName>.apk`
 - Paquete: `com.serch.ambilight`
 - Actividad principal: `com.serch.ambilight/.MainActivity`
 - Puertos: UDP `4210` (vídeo), `4142` (descubrimiento), web `8080`
@@ -13,7 +13,7 @@ pero nada de esto se ha podido probar sin un dispositivo conectado.
 ```powershell
 $adb = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
 & $adb devices
-& $adb install -r "D:\descargas\code AI\SerchAmbilight\app\build\outputs\apk\debug\app-debug.apk"
+& $adb install -r "D:\descargas\code AI\SerchAmbilight\app\build\outputs\apk\debug\SerchAmbilight-v<versionName>.apk"
 & $adb shell am start -n com.serch.ambilight/.MainActivity
 & $adb logcat -c
 & $adb logcat | Select-String "ambilight|Ambilight|FATAL|AndroidRuntime"

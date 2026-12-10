@@ -1,6 +1,6 @@
 {
   "versionCode": 10,
   "versionName": "1.1.7",
-  "url": "https://github.com/blooderscrew1-alt/SerchAmbilight/releases/latest/download/ambilight.apk",
-  "notes": "Corrección: la esquina inicial y el sentido de la tira ahora se aplican correctamente al mapeo."
+  "url": "https://github.com/blooderscrew1-alt/SerchAmbilight/releases/download/v1.1.7/SerchAmbilight-v1.1.7.apk",
+  "notes": "Corrección: la esquina inicial y el sentido de la tira ahora se aplican correctamente al mapeo. El APK ahora incluye la versión en el nombre."
 }

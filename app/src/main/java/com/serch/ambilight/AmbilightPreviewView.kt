@@ -64,7 +64,20 @@ class AmbilightPreviewView @JvmOverloads constructor(
         color = Palette.ACCENT
     }
 
+    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x14FFFFFF
+        strokeWidth = 1f
+    }
+    private val emptyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Palette.DIM
+        textSize = context.dp(12f).toFloat()
+        textAlign = Paint.Align.CENTER
+    }
+
     private val screenRect = RectF()
+    private var cachedShader: LinearGradient? = null
+    private var cachedShaderTop = Float.NaN
+    private var cachedShaderBottom = Float.NaN
 
     fun setSlots(newSlots: List<LedSlot>) {
         slots = newSlots
@@ -106,21 +119,21 @@ class AmbilightPreviewView @JvmOverloads constructor(
         screenRect.set(left, top, left + w, top + h)
 
         // Fondo de la pantalla.
-        screenPaint.shader = LinearGradient(
-            0f, screenRect.top, 0f, screenRect.bottom,
-            intArrayOf(0xFF101B2E.toInt(), 0xFF070B14.toInt()),
-            null,
-            Shader.TileMode.CLAMP
-        )
+        if (cachedShader == null || cachedShaderTop != screenRect.top || cachedShaderBottom != screenRect.bottom) {
+            cachedShaderTop = screenRect.top
+            cachedShaderBottom = screenRect.bottom
+            cachedShader = LinearGradient(
+                0f, screenRect.top, 0f, screenRect.bottom,
+                intArrayOf(0xFF101B2E.toInt(), 0xFF070B14.toInt()),
+                null,
+                Shader.TileMode.CLAMP
+            )
+        }
+        screenPaint.shader = cachedShader
         canvas.drawRoundRect(screenRect, dp(10f).toFloat(), dp(10f).toFloat(), screenPaint)
-        screenPaint.shader = null
         canvas.drawRoundRect(screenRect, dp(10f).toFloat(), dp(10f).toFloat(), framePaint)
 
         // Retícula tenue.
-        val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0x14FFFFFF
-            strokeWidth = 1f
-        }
         for (i in 1..3) {
             val x = screenRect.left + screenRect.width() * i / 4f
             canvas.drawLine(x, screenRect.top + 2f, x, screenRect.bottom - 2f, gridPaint)
@@ -207,16 +220,11 @@ class AmbilightPreviewView @JvmOverloads constructor(
     }
 
     private fun drawEmpty(canvas: Canvas) {
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Palette.DIM
-            textSize = dp(12f).toFloat()
-            textAlign = Paint.Align.CENTER
-        }
         canvas.drawText(
             "Configura los LEDs para ver la vista previa",
             screenRect.centerX(),
             screenRect.centerY(),
-            paint
+            emptyPaint
         )
     }
 

@@ -29,6 +29,9 @@ object ContentDetector {
         val areaRatio: Float get() = widthRatio * heightRatio
     }
 
+    private val litGrid = BooleanArray(GRID_COLS * GRID_ROWS)
+    private val rowMask = BooleanArray(GRID_COLS)
+
     /**
      * @param width ancho de la imagen analizada.
      * @param height alto de la imagen analizada.
@@ -36,6 +39,7 @@ object ContentDetector {
      * @return rectángulo normalizado de la zona activa, o null si no hay una
      *         ventana clara (pantalla completa, escena oscura, etc.).
      */
+    @Synchronized
     fun detect(width: Int, height: Int, lumAt: (Int, Int) -> Int): Rect? {
         if (width < 64 || height < 36) return null
         if (BuildConfig.DEBUG && System.currentTimeMillis() - lastEnterMs > 3_000L) {
@@ -45,26 +49,23 @@ object ContentDetector {
         val cols = GRID_COLS
         val rows = GRID_ROWS
         val total = cols * rows
-        val lit = Array(rows) { BooleanArray(cols) }
+        val lit = litGrid
+        java.util.Arrays.fill(lit, false)
         var litCount = 0
         for (gy in 0 until rows) {
             val y0 = gy * height / rows
             val y1 = ((gy + 1) * height / rows).coerceAtMost(height)
+            val yA = (y0 + (y1 - y0) / 3).coerceIn(0, height - 1)
+            val yB = (y0 + (y1 - y0) * 2 / 3).coerceIn(0, height - 1)
+            val rowOffset = gy * cols
             for (gx in 0 until cols) {
                 val x0 = gx * width / cols
                 val x1 = ((gx + 1) * width / cols).coerceAtMost(width)
-                var sum = 0
-                var count = 0
-                for (sy in 1..3) {
-                    val py = (y0 + (y1 - y0) * sy / 4).coerceIn(0, height - 1)
-                    for (sx in 1..3) {
-                        val px = (x0 + (x1 - x0) * sx / 4).coerceIn(0, width - 1)
-                        sum += lumAt(px, py)
-                        count++
-                    }
-                }
-                if (count > 0 && sum / count > LIT_THRESHOLD) {
-                    lit[gy][gx] = true
+                val xA = (x0 + (x1 - x0) / 3).coerceIn(0, width - 1)
+                val xB = (x0 + (x1 - x0) * 2 / 3).coerceIn(0, width - 1)
+                val sum = lumAt(xA, yA) + lumAt(xB, yA) + lumAt(xA, yB) + lumAt(xB, yB)
+                if ((sum shr 2) > LIT_THRESHOLD) {
+                    lit[rowOffset + gx] = true
                     litCount++
                 }
             }
@@ -77,12 +78,14 @@ object ContentDetector {
         var bestT = 0
         var bestR = 0
         var bestB = 0
+        val mask = rowMask
         for (top in 0 until rows) {
-            val mask = BooleanArray(cols) { true }
+            java.util.Arrays.fill(mask, true)
             for (bot in top until rows) {
+                val botOffset = bot * cols
                 var any = false
                 for (x in 0 until cols) {
-                    if (mask[x] && !lit[bot][x]) mask[x] = false
+                    if (mask[x] && !lit[botOffset + x]) mask[x] = false
                     if (mask[x]) any = true
                 }
                 if (!any) break

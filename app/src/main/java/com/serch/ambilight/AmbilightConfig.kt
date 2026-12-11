@@ -30,7 +30,7 @@ data class AmbilightConfig(
 
     val gamma: Float = 2.2f,
     val saturation: Float = 1.0f,
-    val smoothing: Float = 0.35f,
+    val smoothing: Float = 0.20f,
     val brightness: Int = 80,
     val gainR: Int = 100,              // balance de blancos por canal (%)
     val gainG: Int = 100,
@@ -191,7 +191,7 @@ object Presets {
             effect = Effects.SCREEN,
             quality = 2,
             fps = 60,
-            smoothing = 0.15f,
+            smoothing = 0.08f,
             saturation = 1.15f,
             gamma = 2.0f,
             brightness = 90,
@@ -202,7 +202,7 @@ object Presets {
             effect = Effects.AUDIO_REACTIVE,
             quality = 1,
             fps = 60,
-            smoothing = 0.25f,
+            smoothing = 0.20f,
             saturation = 1.2f,
             brightness = 85,
             autoBrightness = false
@@ -211,7 +211,7 @@ object Presets {
             effect = Effects.SCREEN,
             quality = 1,
             fps = 24,
-            smoothing = 0.55f,
+            smoothing = 0.45f,
             saturation = 0.95f,
             gamma = 2.5f,
             brightness = 35,
@@ -222,7 +222,7 @@ object Presets {
             effect = Effects.SCREEN,
             quality = 1,
             fps = 30,
-            smoothing = 0.4f,
+            smoothing = 0.25f,
             saturation = 1.0f,
             gamma = 2.2f,
             brightness = 75,
@@ -275,7 +275,7 @@ class ConfigStore(context: Context) {
 
             gamma = prefs.getFloat(K_GAMMA, 2.2f).coerceIn(1.0f, 3.2f),
             saturation = prefs.getFloat(K_SAT, 1.0f).coerceIn(0f, 1.6f),
-            smoothing = prefs.getFloat(K_SMOOTH, 0.35f).coerceIn(0f, 0.95f),
+            smoothing = prefs.getFloat(K_SMOOTH, 0.20f).coerceIn(0f, 0.95f),
             brightness = prefs.getInt(K_BRIGHT, 80).coerceIn(0, 100),
             gainR = prefs.getInt(K_GAIN_R, 100).coerceIn(50, 150),
             gainG = prefs.getInt(K_GAIN_G, 100).coerceIn(50, 150),

@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Motor central: mantiene la captura, el mapeo de LEDs, el envío UDP y los
@@ -52,23 +53,50 @@ class AmbilightEngine(
     private var effectTask: Runnable? = null
     private var testRestore: Runnable? = null
     private var testUntil = 0L
-    private var latencyQueue = ArrayDeque<IntArray>()
-    private val framePending = AtomicBoolean(false)
+    private var latencyQueue = ArrayDeque<DelayedFrame>()
+    private val latestFrameRef = AtomicReference<IntArray?>(null)
+    private val spareFrameRef = AtomicReference<IntArray?>(null)
+    private val frameDrainScheduled = AtomicBoolean(false)
+    private val drainFrameTask = Runnable {
+        frameDrainScheduled.set(false)
+        val frame = latestFrameRef.getAndSet(null) ?: return@Runnable
+        processFrame(frame)
+        spareFrameRef.compareAndSet(null, frame)
+    }
+    private val flushLatencyTask = Runnable {
+        if (!running || effect != Effects.SCREEN || !power || paused) return@Runnable
+        if (!RuntimeState.capturing || !bindingVerified) return@Runnable
+        val wall = System.currentTimeMillis()
+        if (wall < testUntil || wall < greetingUntil) return@Runnable
+        flushLatencyQueue(SystemClock.elapsedRealtime())
+    }
+
+    /** Último fotograma crudo recibido para reanudar pantallas estáticas sin esperar nuevo frame del SO. */
+    private var lastCapturedRaw: IntArray? = null
+
+    /** Estado del filtro anti-ruido temporal para estabilizar colores en imágenes estáticas. */
+    private var stableRaw: IntArray? = null
+    private var driftCount: IntArray? = null
+    private var lastAdjustMs = 0L
+    private val adjustOutBuffers = arrayOf(IntArray(0), IntArray(0))
+    private var adjustOutIdx = 0
+    private var effectOutBuf = IntArray(0)
+    private var audioScaledLevels = FloatArray(0)
 
     /**
      * Último fotograma enviado y cuándo (elapsedRealtime). Se reenvía cada
-     * pocos segundos mientras la captura está activa: el firmware apaga la
-     * tira si pasan 5 s sin tramas y una imagen estática puede no generar
-     * fotogramas nuevos en MediaProjection. Reenviar el mismo fotograma
-     * mantiene la luz sin cambiar el color.
+     * poco mientras la captura está activa: el firmware apaga la tira si pasan
+     * 5 s sin tramas y una imagen estática puede no generar fotogramas nuevos
+     * en MediaProjection. Reenviar el mismo fotograma mantiene la luz exacta.
      */
     @Volatile
     private var lastSentFrame: IntArray? = null
     @Volatile
     private var lastSentAt = 0L
 
-    /** Ganancia del brillo automático, suavizada para no bombear en escenas fijas. */
+    /** Ganancia del brillo automático, suavizada y con zona muerta para no bombear en escenas fijas. */
     private var autoGain = 1f
+    private var lastAutoAvg = -1f
 
     private val keepAliveTask = object : Runnable {
         override fun run() {
@@ -164,6 +192,12 @@ class AmbilightEngine(
             RuntimeState.captureFps = 0
             lastSentFrame = null
             lastSentAt = 0L
+            lastCapturedRaw = null
+            stableRaw = null
+            driftCount = null
+            lastAdjustMs = 0L
+            lastAutoAvg = -1f
+            latencyQueue.clear()
             sendCommandChecked("SCREEN_STOP")
             sendCommandChecked("SET_POWER false")
             onStatus("Captura congelada · recuperando")
@@ -305,6 +339,10 @@ class AmbilightEngine(
             mapper = null
             mapperVersion = -1
             previous = null
+            stableRaw = null
+            driftCount = null
+            lastAdjustMs = 0L
+            lastAutoAvg = -1f
             latencyQueue.clear()
             ensureMapper(cfg)
             syncRuntime(cfg)
@@ -344,6 +382,10 @@ class AmbilightEngine(
             syncFirmware(cfg)
             verifyBinding()
             if (cfg.effect != effect) applyEffect(cfg, cfg.effect, force = true)
+            if (effect == Effects.SCREEN && power && !paused) {
+                sampler?.requestRefresh()
+                screenshotSampler?.requestRefresh()
+            }
         }
     }
 
@@ -367,6 +409,10 @@ class AmbilightEngine(
             // APP_SYNC también lleva leds=, para firmwares que no conozcan
             // SET_TOTAL_LEDS.
             syncFirmware(cfg)
+            if (effect == Effects.SCREEN && power && !paused) {
+                sampler?.requestRefresh()
+                screenshotSampler?.requestRefresh()
+            }
         }
     }
 
@@ -380,10 +426,12 @@ class AmbilightEngine(
                 if (accessibility) {
                     if (screenshotSampler == null) startAccessibilityCapture(cfg)
                     screenshotSampler?.setActive(true)
+                    screenshotSampler?.requestRefresh()
                     power = true
                     RuntimeState.power = true
                     sendCommandChecked("SET_POWER true")
                     syncFirmware(cfg)
+                    reemitCachedIfStatic(cfg)
                     onStatus("Luces encendidas")
                     return@post
                 }
@@ -405,11 +453,14 @@ class AmbilightEngine(
                 if (effect == Effects.SCREEN) {
                     sampler?.setActive(true)
                     if (sampler == null && projection != null) startSampling(cfg)
+                    sampler?.requestRefresh()
+                    reemitCachedIfStatic(cfg)
                 }
             } else {
                 screenshotSampler?.setActive(false)
                 lastSentFrame = null
                 lastSentAt = 0L
+                latencyQueue.clear()
                 sendCommandChecked("SET_POWER false")
             }
             onStatus(if (on) "Luces encendidas" else "Luces apagadas")
@@ -457,7 +508,7 @@ class AmbilightEngine(
         val b = c.effectColor and 0xFF
         if (effect == Effects.STATIC_COLOR) {
             sendCommandChecked("SET_COLOR r=$r g=$g b=$b")
-            RuntimeState.lastFrame = IntArray(c.totalLeds) { c.effectColor }
+            RuntimeState.publishFrame(IntArray(c.totalLeds) { c.effectColor })
         } else if (Effects.isFirmware(effect)) {
             sendCommandChecked("SET_MODE name=$effect speed=${c.effectSpeed} color=${c.effectColor and 0xFFFFFF}")
         }
@@ -473,7 +524,14 @@ class AmbilightEngine(
         handler.post {
             paused = value
             RuntimeState.paused = value
-            if (value) latencyQueue.clear()
+            if (value) {
+                latencyQueue.clear()
+                handler.removeCallbacks(flushLatencyTask)
+            } else if (running && power && effect == Effects.SCREEN) {
+                sampler?.requestRefresh()
+                screenshotSampler?.requestRefresh()
+                reemitCachedIfStatic(ConfigBus.config)
+            }
         }
     }
 
@@ -594,6 +652,12 @@ class AmbilightEngine(
             RuntimeState.captureFps = 0
             lastSentFrame = null
             lastSentAt = 0L
+            lastCapturedRaw = null
+            stableRaw = null
+            driftCount = null
+            lastAdjustMs = 0L
+            lastAutoAvg = -1f
+            latencyQueue.clear()
         }
     }
 
@@ -628,6 +692,7 @@ class AmbilightEngine(
             if (effect == Effects.SCREEN) {
                 if (sampler == null) startSampling(cfg) else {
                     sampler?.setActive(true)
+                    sampler?.requestRefresh()
                     RuntimeState.capturing = true
                     if (cfg.forceOverlay) screenOverlay.show()
                 }
@@ -659,6 +724,12 @@ class AmbilightEngine(
             RuntimeState.captureFps = 0
             lastSentFrame = null
             lastSentAt = 0L
+            lastCapturedRaw = null
+            stableRaw = null
+            driftCount = null
+            lastAdjustMs = 0L
+            lastAutoAvg = -1f
+            latencyQueue.clear()
             releaseProjection()
             onStatus("Captura detenida · pulsa INICIAR para reanudar")
         }
@@ -716,26 +787,28 @@ class AmbilightEngine(
             sendCommandChecked("SET_POWER true")
             sendCommandChecked("SCREEN_START")
             sendFrameChecked(out)
-            RuntimeState.lastFrame = out
+            RuntimeState.publishFrame(out)
             // Oculta los fotogramas de la TV durante un instante para que el
             // patrón se vea aunque la captura esté activa.
             testUntil = System.currentTimeMillis() + 1500L
-            // Los efectos del firmware se dibujan en el ESP32: tras el patrón
-            // hay que devolverle el modo o la tira se quedaría a oscuras.
-            if (effect != Effects.SCREEN) {
-                val restoreEffect = effect
-                val restore = Runnable {
-                    testRestore = null
-                    if (running && effect == restoreEffect && effect != Effects.SCREEN) {
-                        applyEffect(ConfigBus.config, effect, force = true)
-                        // El patrón pudo encender la tira: devuelve el estado
-                        // de potencia que tenía el motor antes de la prueba.
-                        sendCommandChecked(if (power) "SET_POWER true" else "SET_POWER false")
-                    }
+            val restore = Runnable {
+                testRestore = null
+                if (!running) return@Runnable
+                val currentCfg = ConfigBus.config
+                if (effect != Effects.SCREEN) {
+                    applyEffect(currentCfg, effect, force = true)
+                    // El patrón pudo encender la tira: devuelve el estado
+                    // de potencia que tenía el motor antes de la prueba.
+                    sendCommandChecked(if (power) "SET_POWER true" else "SET_POWER false")
+                } else if (power && !paused) {
+                    sampler?.requestRefresh()
+                    screenshotSampler?.requestRefresh()
+                    reemitCachedIfStatic(currentCfg)
                 }
-                testRestore = restore
-                handler.postDelayed(restore, 2600L)
             }
+            testRestore = restore
+            val restoreDelay = if (effect != Effects.SCREEN) 2600L else 1550L
+            handler.postDelayed(restore, restoreDelay)
         }
     }
 
@@ -777,7 +850,7 @@ class AmbilightEngine(
                     out
                 )
                 sendFrameChecked(out)
-                RuntimeState.lastFrame = out
+                RuntimeState.publishFrame(out)
                 handler.postDelayed(this, 33L)
             }
         }
@@ -793,12 +866,18 @@ class AmbilightEngine(
             sendCommandChecked("SCREEN_START")
             sendCommandChecked(if (power) "SET_POWER true" else "SET_POWER false")
             if (power) {
-                if (sampler == null) {
+                if (sampler == null && projection != null) {
                     startSampling(cfg)
                 } else {
                     sampler?.setActive(true)
-                    RuntimeState.capturing = true
+                    sampler?.requestRefresh()
+                    screenshotSampler?.setActive(true)
+                    screenshotSampler?.requestRefresh()
+                    if (sampler != null || screenshotSampler != null) {
+                        RuntimeState.capturing = true
+                    }
                 }
+                reemitCachedIfStatic(cfg)
             }
         } else {
             applyEffect(cfg, effect, force = true)
@@ -838,6 +917,21 @@ class AmbilightEngine(
         releaseProjection()
         controller.close()
         previous = null
+        lastCapturedRaw = null
+        stableRaw = null
+        driftCount = null
+        lastAdjustMs = 0L
+        lastAutoAvg = -1f
+        adjustOutBuffers[0] = IntArray(0)
+        adjustOutBuffers[1] = IntArray(0)
+        effectOutBuf = IntArray(0)
+        audioScaledLevels = FloatArray(0)
+        latencyQueue.clear()
+        latestFrameRef.set(null)
+        spareFrameRef.set(null)
+        frameDrainScheduled.set(false)
+        handler.removeCallbacks(drainFrameTask)
+        handler.removeCallbacks(flushLatencyTask)
         RuntimeState.capturing = false
         RuntimeState.captureHint = ""
         RuntimeState.serviceRunning = false
@@ -869,6 +963,12 @@ class AmbilightEngine(
         RuntimeState.capturing = false
         lastSentFrame = null
         lastSentAt = 0L
+        lastCapturedRaw = null
+        stableRaw = null
+        driftCount = null
+        lastAdjustMs = 0L
+        lastAutoAvg = -1f
+        latencyQueue.clear()
         sendCommandChecked("SCREEN_STOP")
         onStatus("Captura detenida por el sistema")
         onCaptureStopped()
@@ -982,25 +1082,46 @@ class AmbilightEngine(
 
     private fun stopKeepAlive() {
         handler.removeCallbacks(keepAliveTask)
+        handler.removeCallbacks(flushLatencyTask)
         lastSentFrame = null
         lastSentAt = 0L
     }
 
     /**
-     * Reenvía el último fotograma si hace tiempo que no sale ninguno. Evita
-     * que el firmware apague la tira a los 5 s cuando la imagen está quieta y
-     * MediaProjection no entrega fotogramas nuevos. No altera el color: manda
-     * exactamente lo último que se mostró.
+     * Reenvía el último fotograma si hace tiempo que no sale ninguno y drena
+     * cualquier fotograma pendiente en la cola de latencia. Evita que el
+     * firmware apague la tira a los 5 s cuando la imagen está quieta.
      */
     private fun keepAliveTick() {
         if (effect != Effects.SCREEN || !power || paused) return
         if (!RuntimeState.capturing || !bindingVerified) return
         val wall = System.currentTimeMillis()
         if (wall < testUntil || wall < greetingUntil) return
-        val frame = lastSentFrame ?: return
         val now = SystemClock.elapsedRealtime()
+        if (flushLatencyQueue(now)) return
+        val frame = lastSentFrame ?: return
         if (lastSentAt != 0L && now - lastSentAt < KEEPALIVE_MS) return
         if (sendFrameChecked(frame)) lastSentAt = now
+    }
+
+    private fun flushLatencyQueue(now: Long): Boolean {
+        if (latencyQueue.isEmpty()) return false
+        var ready: IntArray? = null
+        while (latencyQueue.isNotEmpty() && latencyQueue.first().deliverAtMs <= now) {
+            ready = latencyQueue.removeFirst().colors
+        }
+        val frame = ready ?: return false
+        if (sendFrameChecked(frame)) {
+            lastSentFrame = frame
+            lastSentAt = now
+        }
+        return true
+    }
+
+    private fun reemitCachedIfStatic(cfg: AmbilightConfig) {
+        val cached = lastCapturedRaw ?: return
+        if (cached.size != cfg.totalLeds) return
+        processFrame(cached)
     }
 
     private fun syncRuntime(cfg: AmbilightConfig) {
@@ -1083,7 +1204,7 @@ class AmbilightEngine(
                             "g=${(cfg.effectColor ushr 8) and 0xFF} b=${cfg.effectColor and 0xFF}"
                     )
                 }
-                RuntimeState.lastFrame = null
+                RuntimeState.publishFrame(null)
                 lastSentFrame = null
                 lastSentAt = 0L
             }
@@ -1096,6 +1217,10 @@ class AmbilightEngine(
             val m = LedMapper(cfg)
             mapper = m
             previous = null
+            stableRaw = null
+            driftCount = null
+            lastAdjustMs = 0L
+            lastAutoAvg = -1f
             controller.configure(cfg)
             sampler?.update(m.slots, cfg.quality, cfg.blackBars, cfg.fps)
             // La captura por accesibilidad tiene su propio búfer de LEDs: si no
@@ -1183,6 +1308,7 @@ class AmbilightEngine(
         if (sampler != null || screenshotSampler != null) RuntimeState.capturing = false
         lastSentFrame = null
         lastSentAt = 0L
+        latencyQueue.clear()
     }
 
     private fun stopSampling() {
@@ -1266,30 +1392,41 @@ class AmbilightEngine(
 
     private fun handleFrame(raw: IntArray) {
         if (!running) return
-        // Si el motor aún no ha procesado el fotograma anterior, se descarta
-        // éste para no acumular retardo. El búfer del sampler se reutiliza,
-        // así que se copia antes de cruzar de hilo.
-        if (!framePending.compareAndSet(false, true)) return
-        val frame = raw.copyOf()
-        val posted = handler.post {
-            framePending.set(false)
-            processFrame(frame)
+        // Conservar siempre el fotograma MÁS RECIENTE reciclando el búfer sin
+        // asignaciones de memoria por fotograma.
+        val n = raw.size
+        var buf = spareFrameRef.getAndSet(null)
+        if (buf == null || buf.size != n) buf = IntArray(n)
+        System.arraycopy(raw, 0, buf, 0, n)
+        val overwritten = latestFrameRef.getAndSet(buf)
+        if (overwritten != null && overwritten.size == n) {
+            spareFrameRef.compareAndSet(null, overwritten)
         }
-        // Si el hilo del motor ya no acepta trabajo, no dejar el flag armado:
-        // todos los fotogramas siguientes se descartarían en silencio.
-        if (!posted) framePending.set(false)
+        if (frameDrainScheduled.compareAndSet(false, true)) {
+            if (!handler.post(drainFrameTask)) {
+                frameDrainScheduled.set(false)
+                latestFrameRef.set(null)
+            }
+        }
     }
 
     private fun processFrame(raw: IntArray) {
         if (!running || !power || paused) return
         if (effect != Effects.SCREEN) return
+        val cached = lastCapturedRaw
+        if (cached == null || cached.size != raw.size) {
+            lastCapturedRaw = raw.copyOf()
+        } else {
+            System.arraycopy(raw, 0, cached, 0, raw.size)
+        }
         if (System.currentTimeMillis() < testUntil) return
         // Durante el arcoíris de bienvenida no se envían fotogramas de la TV.
         if (System.currentTimeMillis() < greetingUntil) return
         val cfg = ConfigBus.config
         ensureMapper(cfg)
-        val adjusted = adjust(raw, cfg)
-        RuntimeState.lastFrame = adjusted
+        val stabilized = stabilizeRaw(raw)
+        val adjusted = adjust(stabilized, cfg)
+        RuntimeState.publishFrame(adjusted)
         // La detección se hace sobre el fotograma crudo: el suavizado puede
         // mantener valores claros durante segundos después de que la captura
         // haya empezado a entregar negro.
@@ -1300,6 +1437,49 @@ class AmbilightEngine(
             lastSentAt = SystemClock.elapsedRealtime()
         }
         countFrame()
+    }
+
+    /**
+     * Suprime microvariaciones (±1..3 LSB por compresión o dithering) en
+     * imágenes estáticas manteniendo transiciones lentas si persisten varios
+     * fotogramas seguidos y dejando pasar cambios reales al instante.
+     */
+    private fun stabilizeRaw(raw: IntArray): IntArray {
+        val n = raw.size
+        var stable = stableRaw
+        var drift = driftCount
+        if (stable == null || drift == null || stable.size != n) {
+            stable = raw.copyOf()
+            drift = IntArray(n)
+            stableRaw = stable
+            driftCount = drift
+            return stable
+        }
+        for (i in 0 until n) {
+            val c = raw[i]
+            val s = stable[i]
+            if (c == s) {
+                drift[i] = 0
+                continue
+            }
+            val dr = kotlin.math.abs(((c ushr 16) and 0xFF) - ((s ushr 16) and 0xFF))
+            val dg = kotlin.math.abs(((c ushr 8) and 0xFF) - ((s ushr 8) and 0xFF))
+            val db = kotlin.math.abs((c and 0xFF) - (s and 0xFF))
+            val maxD = maxOf(dr, dg, db)
+            if (maxD <= NOISE_DEADBAND) {
+                val hits = drift[i] + 1
+                if (hits >= DRIFT_CONFIRM_FRAMES) {
+                    stable[i] = c
+                    drift[i] = 0
+                } else {
+                    drift[i] = hits
+                }
+            } else {
+                stable[i] = c
+                drift[i] = 0
+            }
+        }
+        return stable
     }
 
     /**
@@ -1392,31 +1572,55 @@ class AmbilightEngine(
         }
     }
 
-    /** Compensa el retardo visual de la tira manteniendo una cola corta de fotogramas. */
+    /** Compensa el retardo visual de la tira por tiempo real para no atascar escenas estáticas. */
     private fun applyLatency(frame: IntArray, cfg: AmbilightConfig): IntArray? {
-        val frameMs = 1000f / cfg.fps.coerceIn(15, 60)
-        val delayFrames = (cfg.latencyMs / frameMs).toInt().coerceIn(0, 8)
-        if (delayFrames == 0) {
+        val delayMs = cfg.latencyMs.coerceIn(0, 250).toLong()
+        if (delayMs <= 0L) {
             latencyQueue.clear()
+            handler.removeCallbacks(flushLatencyTask)
             return frame
         }
-        latencyQueue.addLast(frame.copyOf())
-        while (latencyQueue.size > delayFrames) {
-            return latencyQueue.removeFirst()
+        val now = SystemClock.elapsedRealtime()
+        latencyQueue.addLast(DelayedFrame(now + delayMs, frame.copyOf()))
+        while (latencyQueue.size > 16) {
+            latencyQueue.removeFirst()
         }
-        return null
+        var ready: IntArray? = null
+        while (latencyQueue.isNotEmpty() && latencyQueue.first().deliverAtMs <= now) {
+            ready = latencyQueue.removeFirst().colors
+        }
+        if (ready == null && latencyQueue.isNotEmpty()) {
+            handler.removeCallbacks(flushLatencyTask)
+            handler.postDelayed(flushLatencyTask, (latencyQueue.first().deliverAtMs - now).coerceAtLeast(1L))
+        }
+        return ready
     }
 
     private fun adjust(raw: IntArray, cfg: AmbilightConfig): IntArray {
         val n = raw.size
         var prev = previous
-        if (prev == null || prev.size != n * 3) {
+        val firstInit = prev == null || prev.size != n * 3
+        if (firstInit) {
             prev = FloatArray(n * 3)
             previous = prev
         }
-        val alpha = 1f - cfg.smoothing.coerceIn(0f, 0.95f)
+        val nowMs = SystemClock.elapsedRealtime()
+        val dtMs = if (lastAdjustMs == 0L) 33f else (nowMs - lastAdjustMs).coerceIn(8L, 100L).toFloat()
+        lastAdjustMs = nowMs
+
+        val smoothing = cfg.smoothing.coerceIn(0f, 0.95f)
+        val baseAlpha = when {
+            firstInit || smoothing <= 0.001f -> 1f
+            else -> (1f - Math.pow(smoothing.toDouble(), (dtMs / 33.3f).toDouble()).toFloat())
+                .coerceIn(0.02f, 1f)
+        }
         val sat = cfg.saturation.coerceIn(0f, 1.6f)
-        val out = IntArray(n)
+        var out = adjustOutBuffers[adjustOutIdx]
+        if (out.size != n) {
+            out = IntArray(n)
+            adjustOutBuffers[adjustOutIdx] = out
+        }
+        adjustOutIdx = adjustOutIdx xor 1
         for (i in 0 until n) {
             val c = raw[i]
             var r = (c ushr 16) and 0xFF
@@ -1424,50 +1628,72 @@ class AmbilightEngine(
             var b = c and 0xFF
             if (sat != 1f) {
                 val gray = (r * 77 + g * 151 + b * 28) shr 8
-                r = (gray + (r - gray) * sat).toInt().coerceIn(0, 255)
-                g = (gray + (g - gray) * sat).toInt().coerceIn(0, 255)
-                b = (gray + (b - gray) * sat).toInt().coerceIn(0, 255)
+                r = Math.round(gray + (r - gray) * sat).coerceIn(0, 255)
+                g = Math.round(gray + (g - gray) * sat).coerceIn(0, 255)
+                b = Math.round(gray + (b - gray) * sat).coerceIn(0, 255)
             }
             val j = i * 3
-            prev[j] += (r - prev[j]) * alpha
-            prev[j + 1] += (g - prev[j + 1]) * alpha
-            prev[j + 2] += (b - prev[j + 2]) * alpha
+            val dr = r - prev[j]
+            val dg = g - prev[j + 1]
+            val db = b - prev[j + 2]
+            val alpha = if (baseAlpha >= 0.999f) {
+                1f
+            } else {
+                val maxDelta = maxOf(kotlin.math.abs(dr), kotlin.math.abs(dg), kotlin.math.abs(db))
+                if (maxDelta <= 10f) {
+                    baseAlpha
+                } else {
+                    val boostT = ((maxDelta - 10f) / 54f).coerceIn(0f, 1f)
+                    baseAlpha + (1f - baseAlpha) * boostT
+                }
+            }
+            if (alpha >= 0.999f) {
+                prev[j] = r.toFloat()
+                prev[j + 1] = g.toFloat()
+                prev[j + 2] = b.toFloat()
+            } else {
+                prev[j] += dr * alpha
+                prev[j + 1] += dg * alpha
+                prev[j + 2] += db * alpha
+                if (kotlin.math.abs(r - prev[j]) < 0.5f) prev[j] = r.toFloat()
+                if (kotlin.math.abs(g - prev[j + 1]) < 0.5f) prev[j + 1] = g.toFloat()
+                if (kotlin.math.abs(b - prev[j + 2]) < 0.5f) prev[j + 2] = b.toFloat()
+            }
             out[i] = (0xFF shl 24) or
-                (prev[j].toInt().coerceIn(0, 255) shl 16) or
-                (prev[j + 1].toInt().coerceIn(0, 255) shl 8) or
-                prev[j + 2].toInt().coerceIn(0, 255)
+                (Math.round(prev[j]).coerceIn(0, 255) shl 16) or
+                (Math.round(prev[j + 1]).coerceIn(0, 255) shl 8) or
+                Math.round(prev[j + 2]).coerceIn(0, 255)
         }
         if (cfg.autoBrightness && n > 0) {
             var lum = 0L
             for (c in out) {
                 lum += (((c ushr 16) and 0xFF) * 77 + ((c ushr 8) and 0xFF) * 151 + (c and 0xFF) * 28) shr 8
             }
-            val avg = (lum / n).toFloat()
-            // Ganancia objetivo con zona muerta. Antes se recalculaba el
-            // factor en cada fotograma a partir de la media: en escenas
-            // oscuras el ruido de compresión hacía que el brillo subiera y
-            // bajara aunque la imagen estuviera quieta. Ahora se persigue el
-            // objetivo con paso corto y sin saltos. AUTO_BRIGHT_STEP reducido
-            // para suavizar la respuesta con imagen estática (pasado de
-            // 0.06f a 0.04f).
-            val target = if (avg < AUTO_BRIGHT_LIMIT) {
-                1f + 0.45f * (1f - avg / AUTO_BRIGHT_LIMIT)
+            val avg = lum.toFloat() / n
+            if (lastAutoAvg < 0f || kotlin.math.abs(avg - lastAutoAvg) >= 1.5f) {
+                lastAutoAvg = avg
+            }
+            val refAvg = lastAutoAvg
+            val target = if (refAvg < AUTO_BRIGHT_LIMIT) {
+                1f + 0.45f * (1f - refAvg / AUTO_BRIGHT_LIMIT)
             } else {
                 1f
             }
             autoGain += (target - autoGain) * AUTO_BRIGHT_STEP
+            if (kotlin.math.abs(target - autoGain) < 0.008f) autoGain = target
             val boost = autoGain
             if (boost > 1.005f) {
                 for (i in 0 until n) {
                     val c = out[i]
-                    val r = (((c ushr 16) and 0xFF) * boost).toInt().coerceIn(0, 255)
-                    val g = (((c ushr 8) and 0xFF) * boost).toInt().coerceIn(0, 255)
-                    val b = ((c and 0xFF) * boost).toInt().coerceIn(0, 255)
+                    val r = Math.round(((c ushr 16) and 0xFF) * boost).coerceIn(0, 255)
+                    val g = Math.round(((c ushr 8) and 0xFF) * boost).coerceIn(0, 255)
+                    val b = Math.round((c and 0xFF) * boost).coerceIn(0, 255)
                     out[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                 }
             }
         } else {
             autoGain = 1f
+            lastAutoAvg = -1f
         }
         return out
     }
@@ -1504,12 +1730,17 @@ class AmbilightEngine(
                 if (!running || effect != Effects.AUDIO_REACTIVE) return
                 val cfg = ConfigBus.config
                 val n = cfg.totalLeds
-                val out = IntArray(n)
+                if (effectOutBuf.size != n) effectOutBuf = IntArray(n)
+                val out = effectOutBuf
                 val rawLevels = audio?.levels
                 val levels = if (rawLevels != null && cfg.audioSensitivity != 1f) {
-                    FloatArray(rawLevels.size) { i ->
-                        (rawLevels[i] * cfg.audioSensitivity).coerceIn(0f, 1f)
+                    if (audioScaledLevels.size != rawLevels.size) {
+                        audioScaledLevels = FloatArray(rawLevels.size)
                     }
+                    for (i in rawLevels.indices) {
+                        audioScaledLevels[i] = (rawLevels[i] * cfg.audioSensitivity).coerceIn(0f, 1f)
+                    }
+                    audioScaledLevels
                 } else {
                     rawLevels
                 }
@@ -1524,7 +1755,7 @@ class AmbilightEngine(
                 )
                 val greeting = System.currentTimeMillis() < greetingUntil
                 if (power && !paused && !greeting) sendFrameChecked(out)
-                if (!greeting) RuntimeState.lastFrame = out
+                if (!greeting) RuntimeState.publishFrame(out)
                 RuntimeState.audioLevels = levels
                 countFrame()
                 handler.postDelayed(this, 33L)
@@ -1551,6 +1782,8 @@ class AmbilightEngine(
         }
     }
 
+    private class DelayedFrame(val deliverAtMs: Long, val colors: IntArray)
+
     companion object {
         /** Duración del arcoíris de bienvenida. */
         private const val GREETING_MS = 3000L
@@ -1559,18 +1792,24 @@ class AmbilightEngine(
         private const val GREETING_COOLDOWN_MS = 10_000L
 
         /** Cada cuánto se comprueba si hace falta reenviar el último fotograma. */
-        private const val KEEPALIVE_INTERVAL_MS = 1_000L
+        private const val KEEPALIVE_INTERVAL_MS = 750L
 
         /**
          * Silencio máximo entre tramas antes de repetir la última. El firmware
-         * apaga la tira a los 5 s sin paquetes; 1.8 s deja margen de sobra.
+         * apaga la tira a los 5 s sin paquetes; 1.5 s deja margen de sobra.
          */
-        private const val KEEPALIVE_MS = 1_800L
+        private const val KEEPALIVE_MS = 1_500L
 
         /** Luminancia media por debajo de la cual se aplica el refuerzo. */
         private const val AUTO_BRIGHT_LIMIT = 120f
 
         /** Fracción del ajuste de brillo automático aplicada por fotograma. */
-        private const val AUTO_BRIGHT_STEP = 0.04f
+        private const val AUTO_BRIGHT_STEP = 0.14f
+
+        /** Variación mínima por canal (LSB) filtrada en escenas estáticas. */
+        private const val NOISE_DEADBAND = 3
+
+        /** Fotogramas consecutivos necesarios para aceptar un cambio menor o igual al deadband. */
+        private const val DRIFT_CONFIRM_FRAMES = 6
     }
 }

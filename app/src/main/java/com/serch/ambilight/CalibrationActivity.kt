@@ -47,8 +47,13 @@ class CalibrationActivity : Activity() {
     private var powerBefore = true
     private var handledExit = false
 
+    private var lastDrawnHighlight = -2
+    private var lastDrawnFrame: IntArray? = null
+    private var uiStarted = false
+
     private val tick = object : Runnable {
         override fun run() {
+            if (!uiStarted) return
             val p = preview
             if (p != null && p.parent != null) {
                 val key = "${config.ledTop},${config.ledRight},${config.ledBottom}," +
@@ -58,9 +63,14 @@ class CalibrationActivity : Activity() {
                     p.setSlots(LedMapper(config).slots)
                     updateSingleRange()
                 }
-                p.setHighlight(singleIndex)
-                p.setColors(lastFrame)
-                p.invalidate()
+                if (lastDrawnHighlight != singleIndex) {
+                    lastDrawnHighlight = singleIndex
+                    p.setHighlight(singleIndex)
+                }
+                if (lastDrawnFrame !== lastFrame) {
+                    lastDrawnFrame = lastFrame
+                    p.setColors(lastFrame)
+                }
             }
             // El firmware apaga la tira si pasan 3 s sin tramas: se reenvía
             // el patrón activo para que la calibración no se quede a oscuras.
@@ -68,7 +78,7 @@ class CalibrationActivity : Activity() {
             if (patternTick % 14 == 0) {
                 activePattern?.let { sendPattern(it, quiet = true) }
             }
-            main.postDelayed(this, 70L)
+            main.postDelayed(this, 80L)
         }
     }
 
@@ -94,14 +104,27 @@ class CalibrationActivity : Activity() {
         enterImmersive()
         setContentView(buildRoot())
         installBackHandler()
-        main.post(tick)
         // Muestra el patrón de instalación desde el principio: el LED 0 en
         // blanco y el degradado permiten ver el inicio y el sentido reales sin
         // que el usuario tenga que buscar el botón.
         sendPattern("INSTALL", quiet = true)
     }
 
+    override fun onStart() {
+        super.onStart()
+        uiStarted = true
+        main.removeCallbacks(tick)
+        main.post(tick)
+    }
+
+    override fun onStop() {
+        uiStarted = false
+        main.removeCallbacks(tick)
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        uiStarted = false
         main.removeCallbacks(tick)
         // Los patrones de prueba encienden la tira: si antes estaba apagada
         // (o no hay servicio que la controle) se devuelve a negro al salir.
@@ -481,7 +504,7 @@ class CalibrationActivity : Activity() {
                 controller.sendFrame(out)
             }
         }
-        RuntimeState.lastFrame = out
+        RuntimeState.publishFrame(out)
     }
 
     private fun refreshLabels() {

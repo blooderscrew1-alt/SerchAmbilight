@@ -14,6 +14,7 @@ class EffectRenderer {
     private var flashOn = false
     private var lastFlashMs = 0L
     private val random = java.util.Random()
+    private val fallbackLevels = FloatArray(8)
 
     fun render(
         effect: String,
@@ -120,8 +121,13 @@ class EffectRenderer {
     }
 
     private fun renderAudio(n: Int, timeMs: Long, color: Int, levels: FloatArray?, out: IntArray) {
-        val lv = levels ?: FloatArray(8) { b ->
-            (sin(timeMs / 220.0 + b * 0.9) * 0.5 + 0.5).toFloat() * 0.5f
+        val lv = if (levels != null) {
+            levels
+        } else {
+            for (b in 0 until fallbackLevels.size) {
+                fallbackLevels[b] = (sin(timeMs / 220.0 + b * 0.9) * 0.5 + 0.5).toFloat() * 0.5f
+            }
+            fallbackLevels
         }
         val mid = n / 2
         java.util.Arrays.fill(out, 0, n, 0)

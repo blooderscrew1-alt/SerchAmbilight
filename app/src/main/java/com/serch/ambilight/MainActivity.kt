@@ -78,20 +78,44 @@ class MainActivity : Activity() {
     private val effectViews = HashMap<String, LinearLayout>()
 
     private var lastPill = ""
+    private var uiStarted = false
+    private var lastPreviewSeq = -1L
+    private var lastStaticColor = 0
+    private var lastStaticLen = -1
 
     private val previewTick = object : Runnable {
         override fun run() {
+            if (!uiStarted || currentTab != 0) return
             val cfg = ConfigBus.config
             val p = preview
             if (p != null && p.parent != null) {
+                var needsDraw = false
                 if (previewSlotsVersion != ConfigBus.version) {
                     previewSlotsVersion = ConfigBus.version
                     p.setSlots(LedMapper(cfg).slots)
+                    lastPreviewSeq = -1L
+                    needsDraw = true
                 }
                 val live = RuntimeState.lastFrame
                 if (cfg.effect == Effects.SCREEN && RuntimeState.capturing && live != null && live.isNotEmpty()) {
-                    p.setColors(live)
+                    val seq = RuntimeState.frameSeq
+                    if (needsDraw || seq != lastPreviewSeq) {
+                        lastPreviewSeq = seq
+                        p.setColors(live)
+                    }
+                } else if (cfg.effect == Effects.STATIC_COLOR) {
+                    if (needsDraw || lastPreviewSeq != -2L ||
+                        lastStaticColor != cfg.effectColor || lastStaticLen != cfg.totalLeds
+                    ) {
+                        lastPreviewSeq = -2L
+                        lastStaticColor = cfg.effectColor
+                        lastStaticLen = cfg.totalLeds
+                        if (previewFrame.size != cfg.totalLeds) previewFrame = IntArray(cfg.totalLeds)
+                        java.util.Arrays.fill(previewFrame, cfg.effectColor)
+                        p.setColors(previewFrame)
+                    }
                 } else {
+                    lastPreviewSeq = -1L
                     if (previewFrame.size != cfg.totalLeds) previewFrame = IntArray(cfg.totalLeds)
                     previewRenderer.render(
                         cfg.effect,
@@ -104,16 +128,16 @@ class MainActivity : Activity() {
                     )
                     p.setColors(previewFrame)
                 }
-                p.invalidate()
             }
-            main.postDelayed(this, 55L)
+            main.postDelayed(this, 66L)
         }
     }
 
     private val statsTick = object : Runnable {
         override fun run() {
+            if (!uiStarted) return
             refreshStats()
-            main.postDelayed(this, 500L)
+            main.postDelayed(this, 600L)
         }
     }
 
@@ -143,8 +167,25 @@ class MainActivity : Activity() {
         }
         main.postDelayed({ maybeAutoCapture() }, 900L)
         main.postDelayed({ maybeShowBackgroundSetup() }, 2_000L)
-        main.post(previewTick)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        uiStarted = true
+        main.removeCallbacks(statsTick)
         main.post(statsTick)
+        if (currentTab == 0) {
+            lastPreviewSeq = -1L
+            main.removeCallbacks(previewTick)
+            main.post(previewTick)
+        }
+    }
+
+    override fun onStop() {
+        uiStarted = false
+        main.removeCallbacks(previewTick)
+        main.removeCallbacks(statsTick)
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -167,8 +208,10 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        uiStarted = false
         main.removeCallbacks(previewTick)
         main.removeCallbacks(statsTick)
+        preview = null
         super.onDestroy()
     }
 
@@ -357,6 +400,11 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
+        main.removeCallbacks(previewTick)
+        if (index == 0 && uiStarted) {
+            lastPreviewSeq = -1L
+            main.post(previewTick)
+        }
         refreshStats()
     }
 

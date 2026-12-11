@@ -32,6 +32,7 @@ class LedController {
     private var lutG: ByteArray = identity()
     private var lutB: ByteArray = identity()
     private val packet = ByteArray(HEADER + CHUNK * 3)
+    private val sendDatagram = DatagramPacket(packet, HEADER)
 
     @Volatile
     var lastSendMs: Long = 0L
@@ -99,7 +100,10 @@ class LedController {
                     p += 3
                 }
                 runCatching {
-                    sock.send(DatagramPacket(packet, HEADER + count * 3, addr, port))
+                    sendDatagram.setData(packet, 0, HEADER + count * 3)
+                    sendDatagram.address = addr
+                    sendDatagram.port = port
+                    sock.send(sendDatagram)
                     lastSendMs = System.currentTimeMillis()
                     sentPackets++
                 }
@@ -115,8 +119,10 @@ class LedController {
             val data = command.toByteArray(Charsets.UTF_8)
             runCatching {
                 sock.send(DatagramPacket(data, data.size, addr, port))
-                RuntimeState.lastCommand = data.toString(Charsets.UTF_8)
-                android.util.Log.i("SerchCmd", "UDP -> ${addr.hostAddress}:$port : $data")
+                RuntimeState.lastCommand = command
+                if (BuildConfig.DEBUG) {
+                    android.util.Log.i("SerchCmd", "UDP -> ${addr.hostAddress}:$port : $command")
+                }
                 lastSendMs = System.currentTimeMillis()
             }
         }

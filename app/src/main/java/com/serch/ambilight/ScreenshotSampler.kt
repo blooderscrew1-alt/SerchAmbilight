@@ -65,46 +65,50 @@ class ScreenshotSampler(
 
     private var failures = 0
     private var announced = false
-    private var lastFrameNs = 0L
     private var lastDebugMs = 0L
 
     private var contentL = 0f
     private var contentT = 0f
     private var contentR = 1f
     private var contentB = 1f
+    private var contentInitialized = false
+
+    private var pixels = IntArray(0)
+    private var pixelsW = 0
+    private var pixelsH = 0
+    private var hasPixels = false
+    private val probePrev = IntArray(PROBE_COUNT)
+    private var probeValid = false
 
     private var windowRect: ContentDetector.Rect? = null
     private var windowCandidate: ContentDetector.Rect? = null
     private var windowHits = 0
     private var windowHoldUntil = 0L
 
-    /**
-     * Instalación de LEDs activa. Se puede cambiar en caliente (sin reiniciar
-     * la captura) cuando el usuario modifica los contadores de LEDs.
-     */
     @Volatile
     private var slots: List<LedSlot> = initialSlots
 
     private var out = IntArray(initialSlots.size)
+    private val sideColor = IntArray(4)
+    private val sideCount = IntArray(4)
+    private val sumR = LongArray(4)
+    private val sumG = LongArray(4)
+    private val sumB = LongArray(4)
 
     private val loop = object : Runnable {
         override fun run() {
             if (!running) return
             val now = SystemClock.elapsedRealtime()
-            // Petición que nunca obtuvo respuesta: se descarta y se reintenta.
-            // Si además se repite, el sampler queda marcado como no sano y el
-            // servicio lo reconstruye.
             if (inFlight && inFlightSince != 0L && now - inFlightSince > CAPTURE_TIMEOUT_MS) {
                 inFlight = false
                 inFlightSince = 0L
                 failures += 3
-                if (failures >= FAILURE_LIMIT) healthy = false
-                if (failures == FAILURE_LIMIT) {
+                val stalled = (if (lastFrameAt != 0L) lastFrameAt else startedAt)
+                if (failures >= FAILURE_LIMIT && stalled != 0L && now - stalled > STALE_MS) {
+                    healthy = false
                     onStatus("Captura por accesibilidad sin respuesta · reintentando")
                 }
             }
-            // Sin ninguna captura válida durante este tiempo: el sampler se marca
-            // como no fiable para que AmbilightEngine lo reconstruya.
             if (lastFrameAt != 0L && now - lastFrameAt > STALE_MS) {
                 healthy = false
             }
@@ -123,16 +127,14 @@ class ScreenshotSampler(
         failures = 0
         healthy = true
         announced = false
+        hasPixels = false
+        probeValid = false
+        contentInitialized = false
         handler.post(loop)
     }
 
     fun isRunning(): Boolean = running
 
-    /**
-     * ¿La captura dejó de ser fiable? A diferencia de una imagen estática en
-     * MediaProjection (que puede no generar fotogramas nuevos), aquí cada
-     * petición debería responder siempre; un sampler mudo es un fallo real.
-     */
     fun isStale(): Boolean {
         if (!running) return true
         if (!healthy) return true
@@ -142,25 +144,34 @@ class ScreenshotSampler(
         return reference != 0L && now - reference > STALE_MS
     }
 
-    /** Pausa/reactiva las capturas sin liberar el servicio de accesibilidad. */
     fun setActive(value: Boolean) {
         active = value
+        if (value) requestRefresh()
     }
 
-    /**
-     * Aplica una instalación nueva sin reiniciar el hilo de captura.
-     *
-     * Antes los contadores sólo se leían al construir el sampler, así que al
-     * subir el número de LEDs la captura por accesibilidad seguía enviando el
-     * total antiguo y las últimas LEDs de la tira nunca se encendían.
-     */
     fun update(newSlots: List<LedSlot>) {
         if (out.size != newSlots.size) out = IntArray(newSlots.size)
         slots = newSlots
+        requestRefresh()
+    }
+
+    /** Re-muestrea inmediatamente la última captura si la pantalla está estática. */
+    fun requestRefresh() {
+        handler.post {
+            if (!running || !active || !hasPixels) return@post
+            samplePixels(pixels, pixelsW, pixelsH, isStatic = true)
+            onFrame(out)
+        }
     }
 
     fun stop() {
         running = false
+        hasPixels = false
+        probeValid = false
+        pixels = IntArray(0)
+        pixelsW = 0
+        pixelsH = 0
+        out = IntArray(0)
         handler.removeCallbacksAndMessages(null)
         handler.post { thread.quitSafely() }
     }
@@ -174,11 +185,20 @@ class ScreenshotSampler(
                 inFlightSince = 0L
                 if (running) {
                     failures++
-                    if (failures >= FAILURE_LIMIT) healthy = false
-                    // El primer fallo suele ser el límite de 333 ms; se avisa
-                    // sólo si persiste.
-                    if (failures == FAILURE_LIMIT) {
+                    val now = SystemClock.elapsedRealtime()
+                    val ref = if (lastFrameAt != 0L) lastFrameAt else startedAt
+                    if (failures >= FAILURE_LIMIT && ref != 0L && now - ref > STALE_MS) {
+                        healthy = false
                         onStatus("Captura por accesibilidad no disponible · revisa el permiso")
+                    } else if (hasPixels && active) {
+                        // En pantallas estáticas algunos equipos rechazan capturas seguidas:
+                        // se mantiene vivo el último fotograma sin cortar la tira.
+                        handler.post {
+                            if (running && active && hasPixels) {
+                                samplePixels(pixels, pixelsW, pixelsH, isStatic = true)
+                                onFrame(out)
+                            }
+                        }
                     }
                 }
                 return@screenshot
@@ -244,73 +264,108 @@ class ScreenshotSampler(
         val source = small ?: bitmap
         val w = source.width.coerceAtLeast(2)
         val h = source.height.coerceAtLeast(2)
-        val pixels = IntArray(w * h)
+        val needed = w * h
+        if (pixels.size < needed) pixels = IntArray(needed)
         source.getPixels(pixels, 0, w, 0, 0, w, h)
+        pixelsW = w
+        pixelsH = h
+        hasPixels = true
+        if (small != null) runCatching { small.recycle() }
 
-        updateContent(pixels, w, h)
+        val isStatic = checkStaticAndUpdateProbe(pixels, w, h)
+        samplePixels(pixels, w, h, isStatic)
+    }
+
+    private fun checkStaticAndUpdateProbe(buf: IntArray, w: Int, h: Int): Boolean {
+        var staticFrame = probeValid
+        var pIdx = 0
+        for (ry in 0 until PROBE_ROWS) {
+            val y = ((ry + 0.5f) * h / PROBE_ROWS).toInt().coerceIn(0, h - 1)
+            val rowOff = y * w
+            for (rx in 0 until PROBE_COLS) {
+                val x = ((rx + 0.5f) * w / PROBE_COLS).toInt().coerceIn(0, w - 1)
+                val c = buf[rowOff + x]
+                if (staticFrame) {
+                    val prev = probePrev[pIdx]
+                    val dr = abs(((c ushr 16) and 0xFF) - ((prev ushr 16) and 0xFF))
+                    val dg = abs(((c ushr 8) and 0xFF) - ((prev ushr 8) and 0xFF))
+                    val db = abs((c and 0xFF) - (prev and 0xFF))
+                    if (dr > 2 || dg > 2 || db > 2) staticFrame = false
+                }
+                if (!staticFrame || !probeValid) probePrev[pIdx] = c
+                pIdx++
+            }
+        }
+        probeValid = true
+        return staticFrame
+    }
+
+    private fun samplePixels(buf: IntArray, w: Int, h: Int, isStatic: Boolean) {
+        if (!isStatic || !contentInitialized) {
+            updateContent(buf, w, h)
+            contentInitialized = true
+        } else if (windowRect != null) {
+            windowHoldUntil = SystemClock.elapsedRealtime() + WINDOW_HOLD_MS
+        }
+
         if (BuildConfig.DEBUG && SystemClock.elapsedRealtime() - lastDebugMs > 3_000L) {
             lastDebugMs = SystemClock.elapsedRealtime()
             var sum = 0L
-            for (c in pixels) {
+            val total = w * h
+            for (i in 0 until total) {
+                val c = buf[i]
                 sum += ((c ushr 16) and 0xFF) + ((c ushr 8) and 0xFF) + (c and 0xFF)
             }
             android.util.Log.i(
                 "ScreenshotSampler",
-                "frame ${w}x${h} avg=${sum / 3 / pixels.size} " +
+                "frame ${w}x${h} avg=${sum / 3 / total} " +
                     "content=${"%.2f".format(contentL)},${"%.2f".format(contentT)}.." +
                     "${"%.2f".format(contentR)},${"%.2f".format(contentB)}"
             )
         }
+
         val areaL = (contentL * w).toInt().coerceIn(0, w - 1)
         val areaT = (contentT * h).toInt().coerceIn(0, h - 1)
         val areaR = ((contentR * w).toInt().coerceIn(areaL + 1, w)) - 1
         val areaB = ((contentB * h).toInt().coerceIn(areaT + 1, h)) - 1
 
-        val taps = when (quality) {
-            0 -> 1
-            1 -> 5
-            else -> 9
-        }
-        val depths = if (quality >= 2) 5 else 3
+        val currentSlots = slots
+        val n = minOf(currentSlots.size, out.size)
+        val maxAlong = if (quality >= 2) 24 else 12
+        val maxDepth = if (quality >= 2) 8 else 5
 
         if (quality == 0) {
-            // Un color predominante por lado.
-            val side = IntArray(4)
-            val count = IntArray(4)
-            val sumR = LongArray(4)
-            val sumG = LongArray(4)
-            val sumB = LongArray(4)
-            for (i in slots.indices) {
-                val c = sampleSlot(pixels, w, h, areaL, areaT, areaR, areaB, slots[i], taps, depths)
-                val e = slots[i].edge.ordinal
+            java.util.Arrays.fill(sideColor, 0)
+            java.util.Arrays.fill(sideCount, 0)
+            java.util.Arrays.fill(sumR, 0L)
+            java.util.Arrays.fill(sumG, 0L)
+            java.util.Arrays.fill(sumB, 0L)
+            for (i in 0 until n) {
+                val c = sampleSlotDense(buf, w, areaL, areaT, areaR, areaB, currentSlots[i], 12, 5)
+                val e = currentSlots[i].edge.ordinal
                 sumR[e] += (c ushr 16) and 0xFF
                 sumG[e] += (c ushr 8) and 0xFF
                 sumB[e] += c and 0xFF
-                count[e]++
-                side[e] = c
+                sideCount[e]++
+                sideColor[e] = c
             }
             for (e in 0 until 4) {
-                if (count[e] > 0) {
-                    side[e] = (0xFF shl 24) or
-                        (((sumR[e] / count[e]).toInt()) shl 16) or
-                        (((sumG[e] / count[e]).toInt()) shl 8) or
-                        ((sumB[e] / count[e]).toInt())
+                val cnt = sideCount[e]
+                if (cnt > 0) {
+                    sideColor[e] = (0xFF shl 24) or
+                        (((sumR[e] / cnt).toInt()) shl 16) or
+                        (((sumG[e] / cnt).toInt()) shl 8) or
+                        ((sumB[e] / cnt).toInt())
                 }
             }
-            for (i in slots.indices) out[i] = side[slots[i].edge.ordinal]
+            for (i in 0 until n) out[i] = sideColor[currentSlots[i].edge.ordinal]
         } else {
-            for (i in slots.indices) {
-                out[i] = sampleSlot(pixels, w, h, areaL, areaT, areaR, areaB, slots[i], taps, depths)
+            for (i in 0 until n) {
+                out[i] = sampleSlotDense(buf, w, areaL, areaT, areaR, areaB, currentSlots[i], maxAlong, maxDepth)
             }
         }
-
-        if (small != null) runCatching { small.recycle() }
     }
 
-    /**
-     * Detecta la ventana de vídeo activa. Se mantiene unos segundos ante
-     * escenas oscuras para que el recorte no baile.
-     */
     private fun updateContent(pixels: IntArray, w: Int, h: Int) {
         if (!detectBars) {
             contentL = 0f
@@ -338,30 +393,16 @@ class ScreenshotSampler(
                 windowCandidate = window
                 windowHits = 1
             }
-            // Tres detecciones seguidas para aceptar un cambio de ventana.
             if (windowHits >= 3) {
                 val current = windowRect
-                // Si la nueva caja está contenida en la actual, probablemente
-                // sea la misma ventana con una escena oscura: se conserva la
-                // grande para no encoger el muestreo.
                 val contained = current != null &&
                     window.l >= current.l - 0.02f &&
                     window.t >= current.t - 0.02f &&
                     window.r <= current.r + 0.02f &&
                     window.b <= current.b + 0.02f
-                // Zona muerta: cambios mínimos no mueven el muestreo.
                 val sameEnough = current != null && current.closeTo(window, 0.03f)
                 if (!sameEnough && !(current != null && contained && now < windowHoldUntil)) {
-                    val changed = current == null || !current.closeTo(window, 0.02f)
                     windowRect = window
-                    if (changed && BuildConfig.DEBUG) {
-                        android.util.Log.i(
-                            "ScreenshotSampler",
-                            "ventana activa l=${"%.3f".format(window.l)} " +
-                                "t=${"%.3f".format(window.t)} r=${"%.3f".format(window.r)} " +
-                                "b=${"%.3f".format(window.b)}"
-                        )
-                    }
                 }
                 windowHoldUntil = now + WINDOW_HOLD_MS
             }
@@ -371,29 +412,36 @@ class ScreenshotSampler(
         }
         if (windowRect != null && now > windowHoldUntil) {
             windowRect = null
-            if (BuildConfig.DEBUG) {
-                android.util.Log.i("ScreenshotSampler", "sin ventana · pantalla completa")
-            }
         }
 
-        val target = windowRect
-        contentL = approach(contentL, target?.l ?: 0f)
-        contentT = approach(contentT, target?.t ?: 0f)
-        contentR = approach(contentR, target?.r ?: 1f)
-        contentB = approach(contentB, target?.b ?: 1f)
+        val wr = windowRect
+        val targetL = wr?.l ?: 0f
+        val targetT = wr?.t ?: 0f
+        val targetR = wr?.r ?: 1f
+        val targetB = wr?.b ?: 1f
+        if (!contentInitialized) {
+            contentL = targetL
+            contentT = targetT
+            contentR = targetR
+            contentB = targetB
+        } else {
+            contentL = approach(contentL, targetL)
+            contentT = approach(contentT, targetT)
+            contentR = approach(contentR, targetR)
+            contentB = approach(contentB, targetB)
+        }
     }
 
-    private fun sampleSlot(
+    private fun sampleSlotDense(
         pixels: IntArray,
         w: Int,
-        h: Int,
         areaL: Int,
         areaT: Int,
         areaR: Int,
         areaB: Int,
         slot: LedSlot,
-        taps: Int,
-        depths: Int
+        maxAlong: Int,
+        maxDepth: Int
     ): Int {
         val aw = (areaR - areaL + 1).coerceAtLeast(1)
         val ah = (areaB - areaT + 1).coerceAtLeast(1)
@@ -401,10 +449,10 @@ class ScreenshotSampler(
         val bandY = (slot.ry * 2f * ah).toInt().coerceIn(1, (ah / 2).coerceAtLeast(1))
         val bandX = (slot.rx * 2f * aw).toInt().coerceIn(1, (aw / 2).coerceAtLeast(1))
 
-        val x0: Int
-        val x1: Int
-        val y0: Int
-        val y1: Int
+        var x0: Int
+        var x1: Int
+        var y0: Int
+        var y1: Int
         if (horizontal) {
             val cx = areaL + slot.x * aw
             val hx = slot.rx * aw
@@ -430,72 +478,67 @@ class ScreenshotSampler(
                 x1 = areaR
             }
         }
+        if (x1 < x0) { val tmp = x0; x0 = x1; x1 = tmp }
+        if (y1 < y0) { val tmp = y0; y0 = y1; y1 = tmp }
 
-        val outer = if (slot.edge == LedEdge.TOP || slot.edge == LedEdge.LEFT) 0 else depths - 1
-        var rAcc = 0
-        var gAcc = 0
-        var bAcc = 0
-        var count = 0
-        // Bloque 2x2 hacia el interior por cada punto: a Media/Alta el ruido de
-        // compresión de un píxel aislado hacía fluctuar el color de cada LED.
-        val box = 2
-        for (tap in 0 until taps) {
-            val f = if (taps == 1) 0.5f else tap.toFloat() / (taps - 1)
-            for (k in 0 until depths) {
-                val frac = if (depths == 1) 0.5f else k.toFloat() / (depths - 1)
-                val px = if (horizontal) {
-                    (x0 + ((x1 - x0) * f).toInt()).coerceIn(0, w - 1)
-                } else {
-                    (x0 + ((x1 - x0) * frac).toInt()).coerceIn(0, w - 1)
-                }
-                val py = if (horizontal) {
-                    (y0 + ((y1 - y0) * frac).toInt()).coerceIn(0, h - 1)
-                } else {
-                    (y0 + ((y1 - y0) * f).toInt()).coerceIn(0, h - 1)
-                }
-                val weight = (depths - abs(k - outer)).coerceAtLeast(1) + (if (k == outer) 2 else 0)
-                val bx0 = if (slot.edge == LedEdge.RIGHT) px - box + 1 else px
-                val by0 = if (slot.edge == LedEdge.BOTTOM) py - box + 1 else py
-                for (yy in by0 until by0 + box) {
-                    val sy = yy.coerceIn(areaT, areaB)
-                    for (xx in bx0 until bx0 + box) {
-                        val sx = xx.coerceIn(areaL, areaR)
-                        val c = pixels[sy * w + sx]
-                        rAcc += ((c ushr 16) and 0xFF) * weight
-                        gAcc += ((c ushr 8) and 0xFF) * weight
-                        bAcc += (c and 0xFF) * weight
-                        count += weight
-                    }
-                }
+        val spanX = x1 - x0 + 1
+        val spanY = y1 - y0 + 1
+        val stepX = if (horizontal) (spanX / maxAlong).coerceAtLeast(1) else (spanX / maxDepth).coerceAtLeast(1)
+        val stepY = if (horizontal) (spanY / maxDepth).coerceAtLeast(1) else (spanY / maxAlong).coerceAtLeast(1)
+
+        var rAcc = 0L
+        var gAcc = 0L
+        var bAcc = 0L
+        var wAcc = 0L
+
+        var py = y0
+        while (py <= y1) {
+            val rowOff = py * w
+            val wy = when (slot.edge) {
+                LedEdge.TOP -> (y1 - py) + 2
+                LedEdge.BOTTOM -> (py - y0) + 2
+                else -> 1
             }
+            var px = x0
+            while (px <= x1) {
+                val weight = when (slot.edge) {
+                    LedEdge.LEFT -> (x1 - px) + 2
+                    LedEdge.RIGHT -> (px - x0) + 2
+                    else -> wy
+                }
+                val c = pixels[rowOff + px]
+                rAcc += ((c ushr 16) and 0xFF) * weight
+                gAcc += ((c ushr 8) and 0xFF) * weight
+                bAcc += (c and 0xFF) * weight
+                wAcc += weight
+                px += stepX
+            }
+            py += stepY
         }
-        return if (count > 0) {
-            (0xFF shl 24) or ((rAcc / count) shl 16) or ((gAcc / count) shl 8) or (bAcc / count)
+        return if (wAcc > 0L) {
+            val r = ((rAcc + wAcc / 2) / wAcc).toInt().coerceIn(0, 255)
+            val g = ((gAcc + wAcc / 2) / wAcc).toInt().coerceIn(0, 255)
+            val b = ((bAcc + wAcc / 2) / wAcc).toInt().coerceIn(0, 255)
+            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
         } else {
             0xFF000000.toInt()
         }
     }
 
-    /** Cambio suave del recorte para que la zona no parpadee LED a LED. */
     private fun approach(current: Float, target: Float): Float {
         val delta = target - current
         if (delta > -0.004f && delta < 0.004f) return target
-        return current + delta * 0.25f
+        return current + delta * 0.45f
     }
 
     companion object {
-        /** Límite del sistema: una captura cada ~333 ms. Se usa un poco más. */
         private const val INTERVAL_MS = 360L
-
-        /** Petición sin callback tras este tiempo: se descarta y se reintenta. */
         private const val CAPTURE_TIMEOUT_MS = 2_500L
-
-        /** Sin ninguna captura válida durante este tiempo: sampler no fiable. */
-        private const val STALE_MS = 8_000L
-
-        private const val FAILURE_LIMIT = 6
-
-        /** Tiempo que se mantiene la ventana detectada ante escenas oscuras. */
+        private const val STALE_MS = 10_000L
+        private const val FAILURE_LIMIT = 12
         private const val WINDOW_HOLD_MS = 15_000L
+        private const val PROBE_COLS = 12
+        private const val PROBE_ROWS = 8
+        private const val PROBE_COUNT = PROBE_COLS * PROBE_ROWS
     }
 }

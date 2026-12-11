@@ -24,6 +24,9 @@ class AudioReactiveSource {
     private var record: AudioRecord? = null
     private var thread: Thread? = null
     private val smoothed = FloatArray(BANDS)
+    private val values = DoubleArray(WINDOW)
+    private val levelBuffers = arrayOf(FloatArray(BANDS), FloatArray(BANDS))
+    private var levelBufIdx = 0
     private val frequencies = floatArrayOf(60f, 120f, 250f, 500f, 1000f, 2000f, 4000f, 8000f)
 
     @SuppressLint("MissingPermission")
@@ -67,8 +70,9 @@ class AudioReactiveSource {
         record = null
         runCatching { rec?.stop() }
         runCatching { rec?.release() }
-        levels = FloatArray(BANDS)
-        for (i in smoothed.indices) smoothed[i] = 0f
+        for (buf in levelBuffers) java.util.Arrays.fill(buf, 0f)
+        levels = levelBuffers[0]
+        java.util.Arrays.fill(smoothed, 0f)
     }
 
     private fun loop(rec: AudioRecord) {
@@ -79,11 +83,11 @@ class AudioReactiveSource {
                 if (read < 0) break
                 continue
             }
-            val values = DoubleArray(read)
-            for (i in 0 until read) values[i] = window[i].toDouble() / 32768.0
+            val n = minOf(read, WINDOW)
+            for (i in 0 until n) values[i] = window[i].toDouble() / 32768.0
 
             for (b in 0 until BANDS) {
-                val raw = goertzel(values, frequencies[b], SAMPLE_RATE)
+                val raw = goertzel(values, n, frequencies[b], SAMPLE_RATE)
                 // Escala logarítmica suave: el oído y los LEDs agradecen el rango.
                 val scaled = (raw * 14.0).toFloat().coerceIn(0f, 1f)
                 val target = sqrt(scaled)
@@ -91,12 +95,14 @@ class AudioReactiveSource {
                 val alpha = if (target > prev) 0.55f else 0.16f
                 smoothed[b] = prev + (target - prev) * alpha
             }
-            levels = smoothed.copyOf()
+            val outBuf = levelBuffers[levelBufIdx]
+            levelBufIdx = levelBufIdx xor 1
+            System.arraycopy(smoothed, 0, outBuf, 0, BANDS)
+            levels = outBuf
         }
     }
 
-    private fun goertzel(samples: DoubleArray, freq: Float, sampleRate: Int): Double {
-        val n = samples.size
+    private fun goertzel(samples: DoubleArray, n: Int, freq: Float, sampleRate: Int): Double {
         if (n == 0) return 0.0
         val k = (0.5 + (n * freq) / sampleRate).toInt()
         val w = (2.0 * Math.PI * k) / n

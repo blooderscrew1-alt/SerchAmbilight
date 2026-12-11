@@ -74,12 +74,14 @@ class AmbilightService : Service() {
                     if (ConfigBus.config.screenOffShutdown) {
                         engine?.screenOff()
                         updateNotification("Pantalla apagada · LEDs en espera")
+                        main.postDelayed({ updateWakeLock() }, 1_600L)
                     }
                 }
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                     RuntimeState.lastScreenEvent = "ON@${System.currentTimeMillis()}"
                     android.util.Log.i("SerchScreen", "ACTION_SCREEN_ON/USER_PRESENT recibido")
                     resumeFromScreenOn()
+                    updateWakeLock()
                 }
             }
         }
@@ -105,16 +107,6 @@ class AmbilightService : Service() {
         // no tiene sentido despertar el equipo cada 15 minutos.
         if (ConfigBus.config.autoStart) runCatching { Watchdog.arm(this) }
         updateWakeLock()
-        // Adquirir un wake lock parcial para mantener la CPU activa y evitar
-        // que el sistema suspenda el servicio.
-        runCatching {
-            val pm = getSystemService(PowerManager::class.java)
-            if (wakeLock == null) {
-                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SerchAmbilight::WakeLock")
-                wakeLock?.setReferenceCounted(false)
-            }
-            if (wakeLock?.isHeld == false) wakeLock?.acquire()
-        }
         main.postDelayed(health, HEALTH_INTERVAL_MS)
     }
 
@@ -170,6 +162,7 @@ class AmbilightService : Service() {
                 ensureStandby()
                 engine?.reload()
                 startWebIfNeeded()
+                updateWakeLock()
                 updateNotification(lastStatus)
             }
 
@@ -240,6 +233,8 @@ class AmbilightService : Service() {
             runCatching { unregisterReceiver(screenReceiver) }
             receiverRegistered = false
         }
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        wakeLock = null
         runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
         wifiLock = null
         RuntimeState.reset()
@@ -268,6 +263,7 @@ class AmbilightService : Service() {
 
     /** El sistema retiró la proyección: se reintenta sin abrir la app. */
     private fun onCaptureLost() {
+        updateWakeLock()
         if (RuntimeState.captureSuppressed) {
             updateNotification("Captura detenida")
             return
@@ -282,6 +278,7 @@ class AmbilightService : Service() {
         val e = engine
         if (e != null && e.canResume()) {
             e.reload()
+            updateWakeLock()
             return
         }
         val target = e ?: AmbilightEngine(
@@ -297,6 +294,8 @@ class AmbilightService : Service() {
         target.start(resultCode, data) {
             ensureProjectionForeground("Sincronizando con la TV")
         }
+        updateWakeLock()
+        main.postDelayed({ updateWakeLock() }, 400L)
     }
 
     private fun resumeFromScreenOn() {
@@ -384,6 +383,7 @@ class AmbilightService : Service() {
      */
     private fun checkHealth() {
         if (stopping) return
+        updateWakeLock()
         // La ventana de autorización de inicio en segundo plano sólo debe vivir
         // mientras dura el intento; en cuanto hay captura o caduca se retira.
         if (launchOverlay?.isShowing == true) {
@@ -619,6 +619,7 @@ class AmbilightService : Service() {
                 } else {
                     e?.setPower(on)
                 }
+                updateWakeLock()
             }
 
             "brightness" -> value.toIntOrNull()?.let { e?.setBrightness(it) }
@@ -662,7 +663,10 @@ class AmbilightService : Service() {
                 }
             }
 
-            "capture_stop" -> e?.stopCapture()
+            "capture_stop" -> {
+                e?.stopCapture()
+                updateWakeLock()
+            }
 
             "pause" -> e?.setPaused(value == "1" || value.equals("true", true))
 
@@ -798,13 +802,14 @@ class AmbilightService : Service() {
     // -------------------------------------------------------------- ajustes
 
     private fun updateWakeLock() {
+        val keepAwake = !stopping && (RuntimeState.capturing || RuntimeState.power)
         val pm = getSystemService(PowerManager::class.java) ?: return
         if (wakeLock == null) {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SerchAmbilight::WakeLock")
             wakeLock?.setReferenceCounted(false)
         }
         val wl = wakeLock ?: return
-        if (ConfigBus.config.autoStart) {
+        if (keepAwake) {
             if (!wl.isHeld) {
                 runCatching { wl.acquire() }
             }
@@ -814,18 +819,18 @@ class AmbilightService : Service() {
             }
         }
         // El Wi-Fi se apaga al dormir la pantalla en algunos TV Box y con él
-        // se pierde el UDP de "apagar LEDs". Un WifiLock mantiene la red viva
-        // durante el SERVICE mientras el ambilight está activo.
+        // se pierde el UDP de "apagar LEDs" o los keepalives en pantalla estática.
         runCatching {
             val wm = getSystemService(WifiManager::class.java)
             if (wifiLock == null) {
+                @Suppress("DEPRECATION")
                 wifiLock = wm?.createWifiLock(
                     WifiManager.WIFI_MODE_FULL_HIGH_PERF,
                     "SerchAmbilight::WifiLock"
                 )
             }
             val wlWifi = wifiLock ?: return@runCatching
-            if (ConfigBus.config.autoStart) {
+            if (keepAwake) {
                 if (!wlWifi.isHeld) wlWifi.acquire()
             } else if (wlWifi.isHeld) {
                 wlWifi.release()
@@ -1021,6 +1026,7 @@ class AmbilightService : Service() {
         engine?.stop()
         engine = null
         stopWeb()
+        updateWakeLock()
         runCatching {
             if (Build.VERSION.SDK_INT >= 24) {
                 stopForeground(STOP_FOREGROUND_REMOVE)

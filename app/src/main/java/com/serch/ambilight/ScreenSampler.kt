@@ -8,23 +8,25 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.WindowManager
-import java.nio.ByteBuffer
+import kotlin.math.abs
 
 /**
  * Captura la pantalla con MediaProjection a baja resolución y muestrea la
- * banda perimetral. Cada LED recibe el color medio de su zona.
+ * banda perimetral. Cada LED recibe el color medio exacto de su zona.
  *
- * Reglas importantes para que funcione en cualquier app:
- *  - Se usan SIEMPRE las dimensiones reales del búfer (image.width/height).
- *    No se suma image.cropRect al índice: en algunos equipos el búfer ya
- *    empieza en el origen del recorte y sumarlo desplazaba el muestreo,
- *    dejando bordes enteros sin leer.
- *  - Cada borde se muestrea pegado a su borde físico. Si un borde sale
- *    oscuro (barra negra, panel lateral de una app, recorte equivocado) se
- *    reintenta un poco más adentro, con un máximo del 18 %: el centro de la
- *    pantalla no se toca nunca.
+ * Optimizaciones clave:
+ *  - Copia en bloque el ByteBuffer nativo a un ByteArray reutilizable y libera
+ *    el Image de inmediato para evitar atascos en SurfaceFlinger y eliminar
+ *    miles de llamadas JNI por fotograma.
+ *  - Muestreo denso por área sobre el ByteArray para obtener precisión exacta
+ *    sin parpadeos de subpíxel ni saltos por compresión.
+ *  - Detección de escena estática: congela el recorte de barras negras y la
+ *    red de rescate cuando la imagen no cambia, y mantiene un latido periódico
+ *    para que los LEDs converjan al color exacto y no se pierda la captura ni
+ *    el keep-alive en escenas quietas.
  */
 class ScreenSampler(
     private val context: Context,
@@ -54,6 +56,21 @@ class ScreenSampler(
     private var contentTop = 0f
     private var contentRight = 1f
     private var contentBottom = 1f
+    private var contentInitialized = false
+
+    // Último búfer capturado para re-muestrear en imágenes estáticas o al cambiar ajustes.
+    private var frameBytes = ByteArray(0)
+    private var frameBytesLen = 0
+    private var frameW = 0
+    private var frameH = 0
+    private var frameRowStride = 0
+    private var framePixelStride = 4
+    private var hasFrame = false
+
+    // Rejilla de 12x8 puntos RGB para detectar rápidamente si la pantalla está quieta.
+    private val probePrev = ByteArray(PROBE_COUNT * 3)
+    private var probeValid = false
+    private var staticSettleLeft = 0
 
     // Zona activa de vídeo cuando no ocupa toda la pantalla (IPTV con menús).
     private var windowRect: ContentDetector.Rect? = null
@@ -61,29 +78,41 @@ class ScreenSampler(
     private var windowHits = 0
     private var windowHoldUntil = 0L
 
-    /**
-     * Recorte de rescate por borde (0 = sin rescate). Se guarda para que la
-     * decisión se mantenga estable entre fotogramas: antes se recalculaba cada
-     * frame y un cambio de 4 niveles movía la zona de muestreo, haciendo que
-     * los LEDs "buscaran" color incluso con una imagen quieta.
-     *
-     * Para imagen estática, aumenta la histéresis: se requiere más confirmaciones
-     * para activar o retirar el rescate y el umbral de movimiento es más exigente.
-     */
+    // Recorte de rescate por borde (0 = sin rescate), con histéresis para evitar saltos.
     private val rescueFrac = FloatArray(4)
-    /**
-     * Histéresis para rescate:
-     * - requiere 5 evaluaciones en lugar de 2 para activar (evita resplandores)
-     * - requiere 5 confirmaciones en lugar de 3 para desactivar
-     * - cambia sólo cuando se detecta un aumento significativo de brillo
-     */
     private val rescueDarkHits = IntArray(4)
     private val rescueLiveHits = IntArray(4)
+
+    // Rectángulos reutilizables por borde para evitar asignaciones por fotograma.
+    private val edgeAreas = Array(4) { RectI(0, 0, 0, 0) }
+    private val baseRect = RectI(0, 0, 0, 0)
+    private val probeRect = RectI(0, 0, 0, 0)
+    private val sideColor = IntArray(4)
+    private val baseLum = FloatArray(4)
 
     var captureWidth: Int = 0
         private set
     var captureHeight: Int = 0
         private set
+
+    private val staticRefreshTask = Runnable {
+        if (!running || !active) return@Runnable
+        val ir = reader
+        if (ir != null) {
+            val pending = runCatching { ir.acquireLatestImage() }.getOrNull()
+            if (pending != null) {
+                consumeImage(pending)
+                return@Runnable
+            }
+        }
+        if (!hasFrame || staticSettleLeft <= 0) return@Runnable
+        staticSettleLeft--
+        processCurrentFrame(isStatic = true)
+        if (staticSettleLeft > 0) {
+            handler.postDelayed(staticRefreshTaskRef, STATIC_SETTLE_MS)
+        }
+    }
+    private val staticRefreshTaskRef: Runnable = staticRefreshTask
 
     fun start(
         initialSlots: List<LedSlot>,
@@ -97,6 +126,7 @@ class ScreenSampler(
             update(initialSlots, initialQuality, bars, fps)
             frameCallback = onFrame
             active = true
+            requestRefresh()
             return
         }
         slots = initialSlots
@@ -115,15 +145,15 @@ class ScreenSampler(
 
         val maxWidth = when (quality) {
             0 -> 320
-            1 -> 640
-            else -> 960
+            1 -> 480
+            else -> 640
         }
         val scale = minOf(1f, maxWidth.toFloat() / dm.widthPixels.coerceAtLeast(1))
         captureWidth = ((dm.widthPixels * scale).toInt().coerceAtLeast(64)) and 0x7FFFFFFE
         captureHeight = ((dm.heightPixels * scale).toInt().coerceAtLeast(64)) and 0x7FFFFFFE
 
         try {
-            val ir = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 3)
+            val ir = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2)
             reader = ir
             ir.setOnImageAvailableListener({ r -> handleImage(r) }, handler)
             val flags = if (compat) {
@@ -151,8 +181,6 @@ class ScreenSampler(
     }
 
     fun update(newSlots: List<LedSlot>, newQuality: Int, bars: Boolean, fps: Int) {
-        // La banda y el número de muestras cambian con la calidad: el rescate
-        // anterior ya no es válido.
         if (newQuality != quality) java.util.Arrays.fill(rescueFrac, 0f)
         slots = newSlots
         quality = newQuality
@@ -160,6 +188,18 @@ class ScreenSampler(
         targetFps = fps.coerceIn(15, 60)
         if (out.size != newSlots.size) out = IntArray(newSlots.size)
         if (!bars) resetContentRect()
+        requestRefresh()
+    }
+
+    /** Re-muestrea inmediatamente el último fotograma si la pantalla está estática. */
+    fun requestRefresh() {
+        handler.post {
+            if (!running || !active || !hasFrame) return@post
+            processCurrentFrame(isStatic = true)
+            staticSettleLeft = 4
+            handler.removeCallbacks(staticRefreshTask)
+            handler.postDelayed(staticRefreshTask, STATIC_SETTLE_MS)
+        }
     }
 
     private fun resetContentRect() {
@@ -167,6 +207,7 @@ class ScreenSampler(
         contentTop = 0f
         contentRight = 1f
         contentBottom = 1f
+        contentInitialized = false
         windowRect = null
         windowCandidate = null
         windowHits = 0
@@ -184,12 +225,18 @@ class ScreenSampler(
     fun stop() {
         running = false
         active = false
+        handler.removeCallbacks(staticRefreshTask)
         releaseInternal()
     }
 
     /** Pausa/reactiva la entrega de fotogramas sin liberar el VirtualDisplay. */
     fun setActive(value: Boolean) {
         active = value
+        if (value) {
+            requestRefresh()
+        } else {
+            handler.removeCallbacks(staticRefreshTask)
+        }
     }
 
     fun release() {
@@ -200,11 +247,19 @@ class ScreenSampler(
 
     private fun releaseInternal() {
         frameCallback = null
+        hasFrame = false
+        probeValid = false
+        contentInitialized = false
+        staticSettleLeft = 0
+        handler.removeCallbacks(staticRefreshTask)
         runCatching { reader?.setOnImageAvailableListener(null, null) }
         runCatching { display?.release() }
         runCatching { reader?.close() }
         display = null
         reader = null
+        frameBytes = ByteArray(0)
+        frameBytesLen = 0
+        out = IntArray(0)
     }
 
     private fun handleImage(ir: ImageReader) {
@@ -215,247 +270,178 @@ class ScreenSampler(
             runCatching { ir.acquireLatestImage()?.close() }
             return
         }
+        val fps = targetFps.coerceIn(15, 60)
         val now = System.nanoTime()
-        val minInterval = 1_000_000_000L / targetFps.coerceIn(15, 60)
-        if (lastFrameNs != 0L && now - lastFrameNs < (minInterval * 0.86f).toLong()) {
-            runCatching { ir.acquireLatestImage()?.close() }
-            return
+        if (fps < 58 && lastFrameNs != 0L) {
+            val minInterval = 1_000_000_000L / fps
+            if (now - lastFrameNs < (minInterval * 0.72f).toLong()) {
+                runCatching { ir.acquireLatestImage()?.close() }
+                return
+            }
         }
         val image = runCatching { ir.acquireLatestImage() }.getOrNull() ?: return
         lastFrameNs = now
+        consumeImage(image)
+    }
+
+    private fun consumeImage(image: android.media.Image) {
         try {
             val plane = image.planes[0]
             val buffer = plane.buffer
             val rowStride = plane.rowStride
             val pixelStride = plane.pixelStride
-            // Dimensiones reales del búfer. No se usa cropRect como origen:
-            // el plano de ImageReader ya describe la imagen completa y sumar
-            // un origen de recorte desplazaba el muestreo en algunos equipos.
             val w = image.width.coerceAtLeast(1)
             val h = image.height.coerceAtLeast(1)
-            if (detectBars && frameIndex % 8 == 0) {
-                detectContent(buffer, rowStride, pixelStride, w, h)
-            }
-            frameIndex++
-            val colors = out
-            if (colors.isEmpty()) return
-            sample(buffer, rowStride, pixelStride, w, h, colors)
-            frameCallback?.invoke(colors)
+            buffer.position(0)
+            val len = buffer.remaining()
+            if (len <= 0) return
+            if (frameBytes.size < len) frameBytes = ByteArray(len)
+            buffer.get(frameBytes, 0, len)
+            frameBytesLen = len
+            frameW = w
+            frameH = h
+            frameRowStride = rowStride
+            framePixelStride = pixelStride
+            hasFrame = true
         } catch (t: Throwable) {
             onError(t.message ?: "Error leyendo la pantalla")
+            return
         } finally {
+            // Liberar el Image inmediatamente antes de procesar para que
+            // SurfaceFlinger no se bloquee esperando un búfer libre.
             runCatching { image.close() }
+        }
+
+        val isStatic = checkStaticAndUpdateProbe(frameBytes, frameBytesLen, frameRowStride, framePixelStride, frameW, frameH)
+        processCurrentFrame(isStatic = isStatic)
+
+        // Tras cualquier fotograma real se programan unos ciclos cortos para que
+        // el suavizado converja exacto si la pantalla queda quieta justo después;
+        // al llegar a 0 el muestreo descansa al 0 % de CPU mientras el keep-alive
+        // del motor mantiene viva la tira sin re-muestrear.
+        staticSettleLeft = if (isStatic) 2 else 6
+        handler.removeCallbacks(staticRefreshTask)
+        handler.postDelayed(staticRefreshTask, STATIC_SETTLE_MS)
+    }
+
+    private fun processCurrentFrame(isStatic: Boolean) {
+        if (!running || !active || !hasFrame) return
+        val buf = frameBytes
+        val limit = frameBytesLen
+        val w = frameW
+        val h = frameH
+        val rowStride = frameRowStride
+        val pixelStride = framePixelStride
+
+        if (detectBars) {
+            if (!isStatic && (frameIndex % 8 == 0 || !contentInitialized)) {
+                detectContent(buf, limit, rowStride, pixelStride, w, h)
+                contentInitialized = true
+            } else if (isStatic && windowRect != null) {
+                // En una imagen estática oscura no caduca la ventana activa.
+                windowHoldUntil = SystemClock.elapsedRealtime() + WINDOW_HOLD_MS
+            }
+        }
+        frameIndex++
+        val colors = out
+        if (colors.isEmpty()) return
+        sample(buf, limit, rowStride, pixelStride, w, h, colors, isStatic)
+        frameCallback?.invoke(colors)
+    }
+
+    /** Comprueba 96 puntos repartidos para detectar escenas estáticas sin coste perceptible. */
+    private fun checkStaticAndUpdateProbe(
+        buf: ByteArray,
+        limit: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        w: Int,
+        h: Int
+    ): Boolean {
+        var staticFrame = probeValid
+        var pIdx = 0
+        for (ry in 0 until PROBE_ROWS) {
+            val y = ((ry + 0.5f) * h / PROBE_ROWS).toInt().coerceIn(0, h - 1)
+            val rowOff = y * rowStride
+            for (rx in 0 until PROBE_COLS) {
+                val x = ((rx + 0.5f) * w / PROBE_COLS).toInt().coerceIn(0, w - 1)
+                val idx = rowOff + x * pixelStride
+                if (idx >= 0 && idx + 2 < limit) {
+                    val r = buf[idx].toInt() and 0xFF
+                    val g = buf[idx + 1].toInt() and 0xFF
+                    val b = buf[idx + 2].toInt() and 0xFF
+                    if (staticFrame) {
+                        val pr = probePrev[pIdx].toInt() and 0xFF
+                        val pg = probePrev[pIdx + 1].toInt() and 0xFF
+                        val pb = probePrev[pIdx + 2].toInt() and 0xFF
+                        if (abs(r - pr) > 2 || abs(g - pg) > 2 || abs(b - pb) > 2) {
+                            staticFrame = false
+                        }
+                    }
+                    if (!staticFrame || !probeValid) {
+                        probePrev[pIdx] = r.toByte()
+                        probePrev[pIdx + 1] = g.toByte()
+                        probePrev[pIdx + 2] = b.toByte()
+                    }
+                }
+                pIdx += 3
+            }
+        }
+        probeValid = true
+        return staticFrame
+    }
+
+    private class RectI(var l: Int, var r: Int, var t: Int, var b: Int) {
+        val w: Int get() = (r - l + 1).coerceAtLeast(1)
+        val h: Int get() = (b - t + 1).coerceAtLeast(1)
+        fun set(nl: Int, nr: Int, nt: Int, nb: Int) {
+            l = nl; r = nr; t = nt; b = nb
         }
     }
 
-    private data class RectI(val l: Int, val r: Int, val t: Int, val b: Int) {
-        val w: Int get() = (r - l + 1).coerceAtLeast(1)
-        val h: Int get() = (b - t + 1).coerceAtLeast(1)
-    }
-
     /**
-     * Muestreo exclusivo del perímetro.
-     *
-     * Cada LED lee únicamente la banda pegada a su borde. El centro de la
-     * pantalla no se toca nunca: no aporta nada al ambilight y sólo añadiría
-     * trabajo y colores mezclados de la escena.
-     *
-     * Primero se muestrea el rectángulo de contenido (recortando barras
-     * negras si las hay). Después, si un borde entero queda casi negro
-     * mientras los demás tienen color, se reintenta ese borde un poco más
-     * adentro (6 %, 12 % y 18 % como máximo). Así un panel lateral oscuro,
-     * una barra negra mal detectada o una app con contenido desplazado nunca
-     * dejan un lado muerto.
+     * Muestreo denso exclusivo del perímetro sobre ByteArray en memoria.
      */
     private fun sample(
-        buf: ByteBuffer,
+        buf: ByteArray,
+        limit: Int,
         rowStride: Int,
         pixelStride: Int,
         w: Int,
         h: Int,
-        colors: IntArray
+        colors: IntArray,
+        isStatic: Boolean
     ) {
         val list = slots
         val n = minOf(list.size, colors.size)
         if (n == 0) return
-        val taps = when (quality) {
-            0 -> 1
-            1 -> 5
-            else -> 9
-        }
-        val limit = buf.limit()
-        val full = RectI(0, w - 1, 0, h - 1)
-        val content = RectI(
-            (contentLeft * w).toInt().coerceIn(0, w - 1),
-            ((contentRight * w).toInt().coerceIn(1, w)) - 1,
-            (contentTop * h).toInt().coerceIn(0, h - 1),
-            ((contentBottom * h).toInt().coerceIn(1, h)) - 1
-        )
-        val base = if (detectBars) content else full
 
-        // MODO BAJO: un único color por lado (color predominante de toda la banda).
-        // Todos los LEDs de un mismo borde reciben el mismo color, lo que da una
-        // iluminación uniforme, suave y de bajo consumo.
+        val baseL = if (detectBars) (contentLeft * w).toInt().coerceIn(0, w - 1) else 0
+        val baseR = if (detectBars) ((contentRight * w).toInt().coerceIn(1, w)) - 1 else w - 1
+        val baseT = if (detectBars) (contentTop * h).toInt().coerceIn(0, h - 1) else 0
+        val baseB = if (detectBars) ((contentBottom * h).toInt().coerceIn(1, h)) - 1 else h - 1
+        val base = baseRect
+        base.set(baseL, maxOf(baseL, baseR), baseT, maxOf(baseT, baseB))
+
         if (quality == 0) {
-            val sideColor = IntArray(4)
-            for (e in LedEdge.values()) {
-                sideColor[e.ordinal] = sampleSideAverage(base, e, buf, rowStride, pixelStride, limit)
+            for (e in EDGES) {
+                sideColor[e.ordinal] = sampleSideAverage(base, e, buf, limit, rowStride, pixelStride)
             }
             for (i in 0 until n) colors[i] = sideColor[list[i].edge.ordinal]
             return
         }
 
-        fun sampleRect(area: RectI, slot: LedSlot): Int {
-            val cw = area.w
-            val ch = area.h
-            // Grosor de la banda en píxeles. Nunca pasa de la mitad del lado,
-            // así el muestreo no puede alcanzar el centro de la pantalla.
-            val bandX = (slot.rx * 2f * cw).toInt().coerceIn(1, (cw / 2).coerceAtLeast(1))
-            val bandY = (slot.ry * 2f * ch).toInt().coerceIn(1, (ch / 2).coerceAtLeast(1))
-            val horizontal = slot.edge == LedEdge.TOP || slot.edge == LedEdge.BOTTOM
-
-            var x0: Int
-            var x1: Int
-            var y0: Int
-            var y1: Int
-            if (horizontal) {
-                val cx = area.l + slot.x * cw
-                val hx = slot.rx * cw
-                x0 = (cx - hx).toInt()
-                x1 = (cx + hx).toInt()
-                if (slot.edge == LedEdge.TOP) {
-                    y0 = area.t
-                    y1 = area.t + bandY
-                } else {
-                    y0 = area.b - bandY
-                    y1 = area.b
-                }
-            } else {
-                val cy = area.t + slot.y * ch
-                val hy = slot.ry * ch
-                y0 = (cy - hy).toInt()
-                y1 = (cy + hy).toInt()
-                if (slot.edge == LedEdge.LEFT) {
-                    x0 = area.l
-                    x1 = area.l + bandX
-                } else {
-                    x0 = area.r - bandX
-                    x1 = area.r
-                }
-            }
-            if (x1 < x0) { val tmp = x0; x0 = x1; x1 = tmp }
-            if (y1 < y0) { val tmp = y0; y0 = y1; y1 = tmp }
-            x0 = x0.coerceIn(area.l, area.r)
-            x1 = x1.coerceIn(area.l, area.r)
-            y0 = y0.coerceIn(area.t, area.b)
-            y1 = y1.coerceIn(area.t, area.b)
-
-            var rAcc = 0
-            var gAcc = 0
-            var bAcc = 0
-            var count = 0
-            // Profundidad de la banda: 3 muestras para Medio, 5 para Alto.
-            val depths = if (quality >= 2) 5 else 3
-            val outerIndex = if (slot.edge == LedEdge.TOP || slot.edge == LedEdge.LEFT) 0 else depths - 1
-            // Cada punto no lee un único píxel: promedio de un bloque 2x2 hacia
-            // el interior. A calidad Media/Alta se captura a más resolución y
-            // el ruido de compresión de un píxel aislado hacía parpadear cada
-            // LED por separado.
-            val box = 2
-            for (tap in 0 until taps) {
-                val f = if (taps == 1) 0.5f else tap.toFloat() / (taps - 1)
-                for (k in 0 until depths) {
-                    val fracK = if (depths == 1) 0.5f else k.toFloat() / (depths - 1)
-                    // El extremo exterior pesa más para que un borde negro
-                    // residual no apague el LED.
-                    val dist = kotlin.math.abs(k - outerIndex)
-                    val weight = (depths - dist).coerceAtLeast(1) + (if (dist == 0) 2 else 0)
-                    val px = if (horizontal) {
-                        (x0 + ((x1 - x0) * f).toInt()).coerceIn(area.l, area.r)
-                    } else {
-                        (x0 + ((x1 - x0) * fracK).toInt()).coerceIn(area.l, area.r)
-                    }
-                    val py = if (horizontal) {
-                        (y0 + ((y1 - y0) * fracK).toInt()).coerceIn(area.t, area.b)
-                    } else {
-                        (y0 + ((y1 - y0) * f).toInt()).coerceIn(area.t, area.b)
-                    }
-                    // El bloque crece hacia dentro (nunca hacia fuera del área).
-                    val bx0 = if (slot.edge == LedEdge.RIGHT) px - box + 1 else px
-                    val by0 = if (slot.edge == LedEdge.BOTTOM) py - box + 1 else py
-                    for (yy in by0 until by0 + box) {
-                        val sy = yy.coerceIn(area.t, area.b)
-                        for (xx in bx0 until bx0 + box) {
-                            val sx = xx.coerceIn(area.l, area.r)
-                            val idx = sy * rowStride + sx * pixelStride
-                            if (idx >= 0 && idx + 2 < limit) {
-                                rAcc += (buf.get(idx).toInt() and 0xFF) * weight
-                                gAcc += (buf.get(idx + 1).toInt() and 0xFF) * weight
-                                bAcc += (buf.get(idx + 2).toInt() and 0xFF) * weight
-                                count += weight
-                            }
-                        }
-                    }
-                }
-            }
-            return if (count > 0) {
-                (0xFF shl 24) or ((rAcc / count) shl 16) or ((gAcc / count) shl 8) or (bAcc / count)
-            } else {
-                0
-            }
-        }
-
-        fun lumOf(area: RectI, edge: LedEdge): Int {
-            val probe = list.firstOrNull { it.edge == edge } ?: return 0
-            val horizontal = edge == LedEdge.TOP || edge == LedEdge.BOTTOM
-            val band = if (horizontal) {
-                (probe.ry * 2f * area.h).toInt().coerceAtLeast(1)
-            } else {
-                (probe.rx * 2f * area.w).toInt().coerceAtLeast(1)
-            }
-            val steps = 12
-            var sum = 0L
-            var count = 0
-            for (i in 0 until steps) {
-                val f = (i + 0.5f) / steps
-                val px: Int
-                val py: Int
-                when (edge) {
-                    LedEdge.TOP -> { px = (area.l + (area.w - 1) * f).toInt(); py = area.t + band / 2 }
-                    LedEdge.BOTTOM -> { px = (area.l + (area.w - 1) * f).toInt(); py = area.b - band / 2 }
-                    LedEdge.LEFT -> { px = area.l + band / 2; py = (area.t + (area.h - 1) * f).toInt() }
-                    LedEdge.RIGHT -> { px = area.r - band / 2; py = (area.t + (area.h - 1) * f).toInt() }
-                }
-                val idx = py.coerceIn(area.t, area.b) * rowStride +
-                    px.coerceIn(area.l, area.r) * pixelStride
-                if (idx >= 0 && idx + 2 < limit) {
-                    val r = buf.get(idx).toInt() and 0xFF
-                    val g = buf.get(idx + 1).toInt() and 0xFF
-                    val b = buf.get(idx + 2).toInt() and 0xFF
-                    sum += ((r * 77 + g * 151 + b * 28) shr 8).toLong()
-                    count++
-                }
-            }
-            return if (count > 0) (sum / count).toInt() else 0
-        }
-
-        // Red de seguridad con histéresis: si un borde sale casi negro y los
-        // demás tienen color, se muestrea un poco más adentro (máx. 18 %). Se
-        // evalúa sólo cada 12 fotogramas y el recorte elegido se conserva; así
-        // una imagen estática no cambia de zona ni de color cada pocos frames.
-        if (frameIndex % 12 == 0) {
-            val baseLum = FloatArray(4)
+        // Sólo reevaluar rescate de bordes oscuros cuando hay movimiento en pantalla:
+        // en una imagen estática el recorte permanece completamente congelado.
+        if (!isStatic && frameIndex % 12 == 0) {
             var bestBase = 0f
-            for (e in LedEdge.values()) {
-                val l = lumOf(base, e).toFloat()
+            for (e in EDGES) {
+                val l = lumOf(base, e, list, buf, limit, rowStride, pixelStride).toFloat()
                 baseLum[e.ordinal] = l
                 if (l > bestBase) bestBase = l
             }
-            for (e in LedEdge.values()) {
+            for (e in EDGES) {
                 val idx = e.ordinal
-                // Retirar el rescate exige 5 confirmaciones: con 3 bastaba y el ruido
-                // de una escena oscura alternaba el recorte, haciendo que los LEDs
-                // parpadearan con imagen estática.
                 if (rescueFrac[idx] > 0f) {
                     if (baseLum[idx] >= DARK_EDGE + 8f) {
                         rescueLiveHits[idx]++
@@ -477,17 +463,13 @@ class ScreenSampler(
                     rescueDarkHits[idx] = 0
                     continue
                 }
-                // Activar el rescate exige 5 confirmaciones: con 2 bastaba y el ruido
-                // de una escena oscura alternaba el recorte, haciendo que los LEDs
-                // parpadearan con imagen estática.
                 rescueDarkHits[idx]++
                 if (rescueDarkHits[idx] < 5) continue
                 var pickFrac = 0f
                 var pickLum = baseLum[idx]
-                for (frac in floatArrayOf(0.06f, 0.12f, 0.18f)) {
-                    val l = lumOf(inset(full, e, frac), e).toFloat()
-                    // Umbral alto: antes bastaban 4 niveles y el ruido movía
-                    // el muestreo de un borde entero.
+                for (frac in RESCUE_FRACS) {
+                    setInset(probeRect, 0, w - 1, 0, h - 1, e, frac)
+                    val l = lumOf(probeRect, e, list, buf, limit, rowStride, pixelStride).toFloat()
                     if (l > pickLum + 12f) {
                         pickLum = l
                         pickFrac = frac
@@ -498,16 +480,24 @@ class ScreenSampler(
             }
         }
 
-        // Rectángulo que se usa para cada borde: el contenido o, si ese borde
-        // necesitó rescate, el recorte interior ya fijado.
-        val rects = HashMap<LedEdge, RectI>(4)
-        for (e in LedEdge.values()) {
-            val frac = rescueFrac[e.ordinal]
-            rects[e] = if (frac > 0f) inset(full, e, frac) else base
+        for (e in EDGES) {
+            val idx = e.ordinal
+            val frac = rescueFrac[idx]
+            val targetArea = edgeAreas[idx]
+            if (frac > 0f) {
+                setInset(targetArea, 0, w - 1, 0, h - 1, e, frac)
+            } else {
+                targetArea.set(base.l, base.r, base.t, base.b)
+            }
         }
 
+        val maxGridAlong = if (quality >= 2) 24 else 12
+        val maxGridDepth = if (quality >= 2) 8 else 5
+
         for (i in 0 until n) {
-            colors[i] = sampleRect(rects[list[i].edge] ?: base, list[i])
+            val slot = list[i]
+            val area = edgeAreas[slot.edge.ordinal]
+            colors[i] = sampleRectDense(area, slot, buf, limit, rowStride, pixelStride, maxGridAlong, maxGridDepth)
         }
 
         if (BuildConfig.DEBUG && frameIndex % 60 == 0) {
@@ -530,15 +520,161 @@ class ScreenSampler(
         }
     }
 
-    /** Reduce el rectángulo desde el borde indicado, sin llegar al centro. */
-    private fun inset(full: RectI, edge: LedEdge, frac: Float): RectI {
-        val dx = (full.w * frac).toInt().coerceAtLeast(0)
-        val dy = (full.h * frac).toInt().coerceAtLeast(0)
-        return when (edge) {
-            LedEdge.TOP -> RectI(full.l, full.r, (full.t + dy).coerceAtMost(full.b - 1), full.b)
-            LedEdge.BOTTOM -> RectI(full.l, full.r, full.t, (full.b - dy).coerceAtLeast(full.t + 1))
-            LedEdge.LEFT -> RectI((full.l + dx).coerceAtMost(full.r - 1), full.r, full.t, full.b)
-            LedEdge.RIGHT -> RectI(full.l, (full.r - dx).coerceAtLeast(full.l + 1), full.t, full.b)
+    /**
+     * Muestrea densamente todos los píxeles (o paso acotado para tiras muy anchas)
+     * dentro de la zona exacta del LED, dando mayor peso al borde exterior.
+     */
+    private fun sampleRectDense(
+        area: RectI,
+        slot: LedSlot,
+        buf: ByteArray,
+        limit: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        maxGridAlong: Int,
+        maxGridDepth: Int
+    ): Int {
+        val cw = area.w
+        val ch = area.h
+        val bandX = (slot.rx * 2f * cw).toInt().coerceIn(1, (cw / 2).coerceAtLeast(1))
+        val bandY = (slot.ry * 2f * ch).toInt().coerceIn(1, (ch / 2).coerceAtLeast(1))
+        val horizontal = slot.edge == LedEdge.TOP || slot.edge == LedEdge.BOTTOM
+
+        var x0: Int
+        var x1: Int
+        var y0: Int
+        var y1: Int
+        if (horizontal) {
+            val cx = area.l + slot.x * cw
+            val hx = slot.rx * cw
+            x0 = (cx - hx).toInt()
+            x1 = (cx + hx).toInt()
+            if (slot.edge == LedEdge.TOP) {
+                y0 = area.t
+                y1 = area.t + bandY - 1
+            } else {
+                y0 = area.b - bandY + 1
+                y1 = area.b
+            }
+        } else {
+            val cy = area.t + slot.y * ch
+            val hy = slot.ry * ch
+            y0 = (cy - hy).toInt()
+            y1 = (cy + hy).toInt()
+            if (slot.edge == LedEdge.LEFT) {
+                x0 = area.l
+                x1 = area.l + bandX - 1
+            } else {
+                x0 = area.r - bandX + 1
+                x1 = area.r
+            }
+        }
+        if (x1 < x0) { val tmp = x0; x0 = x1; x1 = tmp }
+        if (y1 < y0) { val tmp = y0; y0 = y1; y1 = tmp }
+        x0 = x0.coerceIn(area.l, area.r)
+        x1 = x1.coerceIn(area.l, area.r)
+        y0 = y0.coerceIn(area.t, area.b)
+        y1 = y1.coerceIn(area.t, area.b)
+
+        val spanX = x1 - x0 + 1
+        val spanY = y1 - y0 + 1
+        val stepX = if (horizontal) (spanX / maxGridAlong).coerceAtLeast(1) else (spanX / maxGridDepth).coerceAtLeast(1)
+        val stepY = if (horizontal) (spanY / maxGridDepth).coerceAtLeast(1) else (spanY / maxGridAlong).coerceAtLeast(1)
+
+        var rAcc = 0L
+        var gAcc = 0L
+        var bAcc = 0L
+        var wAcc = 0L
+
+        var py = y0
+        while (py <= y1) {
+            val rowOff = py * rowStride
+            val wy = when (slot.edge) {
+                LedEdge.TOP -> (y1 - py) + 2
+                LedEdge.BOTTOM -> (py - y0) + 2
+                else -> 1
+            }
+            var px = x0
+            while (px <= x1) {
+                val idx = rowOff + px * pixelStride
+                if (idx >= 0 && idx + 2 < limit) {
+                    val weight = when (slot.edge) {
+                        LedEdge.LEFT -> (x1 - px) + 2
+                        LedEdge.RIGHT -> (px - x0) + 2
+                        else -> wy
+                    }
+                    rAcc += (buf[idx].toInt() and 0xFF) * weight
+                    gAcc += (buf[idx + 1].toInt() and 0xFF) * weight
+                    bAcc += (buf[idx + 2].toInt() and 0xFF) * weight
+                    wAcc += weight
+                }
+                px += stepX
+            }
+            py += stepY
+        }
+
+        return if (wAcc > 0L) {
+            val r = ((rAcc + wAcc / 2) / wAcc).toInt().coerceIn(0, 255)
+            val g = ((gAcc + wAcc / 2) / wAcc).toInt().coerceIn(0, 255)
+            val b = ((bAcc + wAcc / 2) / wAcc).toInt().coerceIn(0, 255)
+            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        } else {
+            0
+        }
+    }
+
+    private fun lumOf(
+        area: RectI,
+        edge: LedEdge,
+        list: List<LedSlot>,
+        buf: ByteArray,
+        limit: Int,
+        rowStride: Int,
+        pixelStride: Int
+    ): Int {
+        val probe = list.firstOrNull { it.edge == edge } ?: return 0
+        val horizontal = edge == LedEdge.TOP || edge == LedEdge.BOTTOM
+        val band = if (horizontal) {
+            (probe.ry * 2f * area.h).toInt().coerceAtLeast(1)
+        } else {
+            (probe.rx * 2f * area.w).toInt().coerceAtLeast(1)
+        }
+        val steps = 12
+        var sum = 0L
+        var count = 0
+        for (i in 0 until steps) {
+            val f = (i + 0.5f) / steps
+            val px: Int
+            val py: Int
+            when (edge) {
+                LedEdge.TOP -> { px = (area.l + (area.w - 1) * f).toInt(); py = area.t + band / 2 }
+                LedEdge.BOTTOM -> { px = (area.l + (area.w - 1) * f).toInt(); py = area.b - band / 2 }
+                LedEdge.LEFT -> { px = area.l + band / 2; py = (area.t + (area.h - 1) * f).toInt() }
+                LedEdge.RIGHT -> { px = area.r - band / 2; py = (area.t + (area.h - 1) * f).toInt() }
+            }
+            val idx = py.coerceIn(area.t, area.b) * rowStride +
+                px.coerceIn(area.l, area.r) * pixelStride
+            if (idx >= 0 && idx + 2 < limit) {
+                val r = buf[idx].toInt() and 0xFF
+                val g = buf[idx + 1].toInt() and 0xFF
+                val b = buf[idx + 2].toInt() and 0xFF
+                sum += ((r * 77 + g * 151 + b * 28) shr 8).toLong()
+                count++
+            }
+        }
+        return if (count > 0) (sum / count).toInt() else 0
+    }
+
+    private fun setInset(out: RectI, l: Int, r: Int, t: Int, b: Int, edge: LedEdge, frac: Float) {
+        val fw = (r - l + 1).coerceAtLeast(1)
+        val fh = (b - t + 1).coerceAtLeast(1)
+        val dx = (fw * frac).toInt().coerceAtLeast(0)
+        val dy = (fh * frac).toInt().coerceAtLeast(0)
+        when (edge) {
+            LedEdge.TOP -> out.set(l, r, (t + dy).coerceAtMost(b - 1), b)
+            LedEdge.BOTTOM -> out.set(l, r, t, (b - dy).coerceAtLeast(t + 1))
+            LedEdge.LEFT -> out.set((l + dx).coerceAtMost(r - 1), r, t, b)
+            LedEdge.RIGHT -> out.set(l, (r - dx).coerceAtLeast(l + 1), t, b)
         }
     }
 
@@ -549,19 +685,14 @@ class ScreenSampler(
         return (r * 77 + g * 151 + b * 28) shr 8
     }
 
-    /**
-     * Color predominante de toda la banda de un borde (modo Bajo).
-     * Se muestrea una rejilla sobre la tira pegada al borde, dando más peso a
-     * las filas/columnas más externas (las que están justo al borde), que son
-     * las que mejor representan el color que verán los LEDs.
-     */
+    /** Color predominante de toda la banda de un borde (modo Bajo). */
     private fun sampleSideAverage(
         area: RectI,
         edge: LedEdge,
-        buf: ByteBuffer,
+        buf: ByteArray,
+        limit: Int,
         rowStride: Int,
-        pixelStride: Int,
-        limit: Int
+        pixelStride: Int
     ): Int {
         val horizontal = edge == LedEdge.TOP || edge == LedEdge.BOTTOM
         val depth = if (horizontal) {
@@ -578,42 +709,46 @@ class ScreenSampler(
             val f = (i + 0.5f) / along
             for (d in 0 until depth) {
                 val weight = (depth - d).coerceAtLeast(1).toLong()
-                val (px, py) = when (edge) {
-                    LedEdge.TOP -> Pair((area.l + ((area.w - 1) * f).toInt()).coerceIn(area.l, area.r),
-                        (area.t + d).coerceIn(area.t, area.b))
-                    LedEdge.BOTTOM -> Pair((area.l + ((area.w - 1) * f).toInt()).coerceIn(area.l, area.r),
-                        (area.b - d).coerceIn(area.t, area.b))
-                    LedEdge.LEFT -> Pair((area.l + d).coerceIn(area.l, area.r),
-                        (area.t + ((area.h - 1) * f).toInt()).coerceIn(area.t, area.b))
-                    LedEdge.RIGHT -> Pair((area.r - d).coerceIn(area.l, area.r),
-                        (area.t + ((area.h - 1) * f).toInt()).coerceIn(area.t, area.b))
+                val px: Int
+                val py: Int
+                when (edge) {
+                    LedEdge.TOP -> {
+                        px = (area.l + ((area.w - 1) * f).toInt()).coerceIn(area.l, area.r)
+                        py = (area.t + d).coerceIn(area.t, area.b)
+                    }
+                    LedEdge.BOTTOM -> {
+                        px = (area.l + ((area.w - 1) * f).toInt()).coerceIn(area.l, area.r)
+                        py = (area.b - d).coerceIn(area.t, area.b)
+                    }
+                    LedEdge.LEFT -> {
+                        px = (area.l + d).coerceIn(area.l, area.r)
+                        py = (area.t + ((area.h - 1) * f).toInt()).coerceIn(area.t, area.b)
+                    }
+                    LedEdge.RIGHT -> {
+                        px = (area.r - d).coerceIn(area.l, area.r)
+                        py = (area.t + ((area.h - 1) * f).toInt()).coerceIn(area.t, area.b)
+                    }
                 }
                 val idx = py * rowStride + px * pixelStride
                 if (idx >= 0 && idx + 2 < limit) {
-                    rAcc += (buf.get(idx).toInt() and 0xFF) * weight
-                    gAcc += (buf.get(idx + 1).toInt() and 0xFF) * weight
-                    bAcc += (buf.get(idx + 2).toInt() and 0xFF) * weight
+                    rAcc += (buf[idx].toInt() and 0xFF) * weight
+                    gAcc += (buf[idx + 1].toInt() and 0xFF) * weight
+                    bAcc += (buf[idx + 2].toInt() and 0xFF) * weight
                     wAcc += weight
                 }
             }
         }
         return if (wAcc > 0) {
-            (0xFF shl 24) or (((rAcc / wAcc).toInt() and 0xFF) shl 16) or
-                (((gAcc / wAcc).toInt() and 0xFF) shl 8) or ((bAcc / wAcc).toInt() and 0xFF)
+            (0xFF shl 24) or ((((rAcc + wAcc / 2) / wAcc).toInt() and 0xFF) shl 16) or
+                ((((gAcc + wAcc / 2) / wAcc).toInt() and 0xFF) shl 8) or
+                (((bAcc + wAcc / 2) / wAcc).toInt() and 0xFF)
         } else 0
     }
 
-    /**
-     * Detecta barras negras (letterbox / pillarbox) y ajusta la zona útil.
-     *
-     * La detección es simétrica a propósito: sólo se recorta en horizontal si
-     * hay barras a ambos lados y en vertical si las hay arriba y abajo. Así un
-     * panel lateral oscuro de una app (menú, carátula, fondo negro) no
-     * desplaza el muestreo de todos los LEDs hacia el lado contrario. Tampoco
-     * se acepta un recorte que deje menos del 30 % de la pantalla.
-     */
+    /** Detecta barras negras (letterbox / pillarbox) y ajusta la zona útil. */
     private fun detectContent(
-        buf: ByteBuffer,
+        buf: ByteArray,
+        limit: Int,
         rowStride: Int,
         pixelStride: Int,
         w: Int,
@@ -621,14 +756,13 @@ class ScreenSampler(
     ) {
         val stepX = (w / 64).coerceAtLeast(1)
         val stepY = (h / 64).coerceAtLeast(1)
-        val limit = buf.limit()
 
         fun lumAt(x: Int, y: Int): Int {
             val idx = y * rowStride + x * pixelStride
             if (idx < 0 || idx + 2 >= limit) return 0
-            val r = buf.get(idx).toInt() and 0xFF
-            val g = buf.get(idx + 1).toInt() and 0xFF
-            val b = buf.get(idx + 2).toInt() and 0xFF
+            val r = buf[idx].toInt() and 0xFF
+            val g = buf[idx + 1].toInt() and 0xFF
+            val b = buf[idx + 2].toInt() and 0xFF
             return (r * 77 + g * 151 + b * 28) shr 8
         }
 
@@ -656,10 +790,6 @@ class ScreenSampler(
             return if (count > 0) sum / count else 0
         }
 
-        // Se reduce el máximo de recorte al 15 % para evitar que una UI oscura
-        // (menú lateral, panel, etc.) se confunda con una barra negra y recorte
-        // la zona útil de forma exagerada. El umbral de "oscuro" sube a 10 y
-        // el de "contenido" a 30 para ser más exigente.
         val maxY = (h * 0.15f).toInt().coerceAtLeast(1)
         val maxX = (w * 0.15f).toInt().coerceAtLeast(1)
         val dark = 10
@@ -674,13 +804,9 @@ class ScreenSampler(
         var right = w - 1
         while (right > w - 1 - maxX && colLum(right) < dark) right--
 
-        // Barra mínima del 3 % para evitar falsos positivos con UI oscura.
         val minY = (h * 0.03f).toInt().coerceAtLeast(2)
         val minX = (w * 0.03f).toInt().coerceAtLeast(2)
 
-        // Sólo se recorta cuando la banda es realmente negra y el contenido
-        // que empieza justo después es claramente visible. Una escena oscura
-        // no debe confundirse con letterbox y "acercar" el muestreo.
         val topDark = top >= minY && top < maxY && rowLum(top) >= content
         val bottomDark = bottom <= h - 1 - minY && bottom > h - 1 - maxY &&
             bottom < h - 1 && rowLum(bottom) >= content
@@ -688,7 +814,6 @@ class ScreenSampler(
         val rightDark = right <= w - 1 - minX && right > w - 1 - maxX &&
             right < w - 1 && colLum(right) >= content
 
-        // Recorte simétrico: las dos barras opuestas o ninguna.
         val vertical = topDark && bottomDark &&
             (bottom - top + 1) >= (h * 0.70f).toInt().coerceAtLeast(1)
         val horizontal = leftDark && rightDark &&
@@ -699,35 +824,8 @@ class ScreenSampler(
         val targetLeft = if (horizontal) left.toFloat() / w else 0f
         val targetRight = if (horizontal) (right + 1).toFloat() / w else 1f
 
-        if (BuildConfig.DEBUG) {
-            android.util.Log.i(
-                "ScreenSampler",
-                "bars t=$top b=$bottom l=$left r=$right v=$vertical h=$horizontal " +
-                    "rowT=${rowLum(top)} rowB=${rowLum(bottom)} " +
-                    "colL=${colLum(left)} colR=${colLum(right)} " +
-                    "-> T=${"%.3f".format(targetTop)} B=${"%.3f".format(targetBottom)} " +
-                    "L=${"%.3f".format(targetLeft)} R=${"%.3f".format(targetRight)}"
-            )
-        }
-
-        if (BuildConfig.DEBUG) {
-            android.util.Log.i(
-                "ScreenSampler",
-                "bars top=$top bottom=$bottom left=$left right=$right " +
-                    "v=$vertical h=$horizontal -> " +
-                    "t=${"%.3f".format(targetTop)} b=${"%.3f".format(targetBottom)} " +
-                    "l=${"%.3f".format(targetLeft)} r=${"%.3f".format(targetRight)}"
-            )
-        }
-
-        // Muchos reproductores IPTV (Xuper, etc.) no llenan la pantalla: el
-        // vídeo es un rectángulo dentro de la app con menús laterales y
-        // márgenes negros. Con las barras simétricas no se detecta y el
-        // muestreo se queda en los bordes negros (por eso "sólo leía un lado").
-        // Se busca el bloque iluminado más grande y, si es claramente menor que
-        // la pantalla, se usa como zona activa.
         val window = ContentDetector.detect(w, h) { x, y -> lumAt(x, y) }
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         if (window != null) {
             val candidate = windowCandidate
             if (candidate != null && candidate.closeTo(window)) {
@@ -736,19 +834,13 @@ class ScreenSampler(
                 windowCandidate = window
                 windowHits = 1
             }
-            // Tres detecciones seguidas, no dos: con dos, una escena oscura
-            // podía alternar la ventana entre fotogramas y mover todo el
-            // muestreo (los LEDs parecían "buscar" color).
             if (windowHits >= 3) {
                 val current = windowRect
-                // Una caja contenida en la actual suele ser la misma ventana
-                // con una escena oscura: se conserva la grande.
                 val contained = current != null &&
                     window.l >= current.l - 0.02f &&
                     window.t >= current.t - 0.02f &&
                     window.r <= current.r + 0.02f &&
                     window.b <= current.b + 0.02f
-                // Zona muerta: si la nueva caja es casi la misma, no se toca.
                 val sameEnough = current != null && current.closeTo(window, 0.03f)
                 if (!sameEnough && !(current != null && contained && now < windowHoldUntil)) {
                     windowRect = window
@@ -760,7 +852,6 @@ class ScreenSampler(
             windowHits = 0
         }
         if (windowRect != null && now > windowHoldUntil) {
-            // No se encontró nada estable: volver a la pantalla completa.
             windowRect = null
         }
 
@@ -770,37 +861,39 @@ class ScreenSampler(
         val targetL = wr?.l ?: targetLeft
         val targetR = wr?.r ?: targetRight
 
-        if (BuildConfig.DEBUG && wr != null) {
-            android.util.Log.i(
-                "ScreenSampler",
-                "ventana activa l=${"%.3f".format(wr.l)} t=${"%.3f".format(wr.t)} " +
-                    "r=${"%.3f".format(wr.r)} b=${"%.3f".format(wr.b)}"
-            )
+        if (!contentInitialized) {
+            contentTop = targetT
+            contentBottom = targetB
+            contentLeft = targetL
+            contentRight = targetR
+        } else {
+            contentTop = approach(contentTop, targetT)
+            contentBottom = approach(contentBottom, targetB)
+            contentLeft = approach(contentLeft, targetL)
+            contentRight = approach(contentRight, targetR)
         }
-
-        contentTop = approach(contentTop, targetT)
-        contentBottom = approach(contentBottom, targetB)
-        contentLeft = approach(contentLeft, targetL)
-        contentRight = approach(contentRight, targetR)
     }
 
-    /** Cambio suave del recorte para que las barras no parpadeen LED a LED. */
     private fun approach(current: Float, target: Float): Float {
         val delta = target - current
         if (delta > -0.004f && delta < 0.004f) return target
-        // Paso más corto: un salto grande de la ventana detectada ya no
-        // arrastra el color de todos los LEDs en un par de fotogramas.
-        return current + delta * 0.25f
+        return current + delta * 0.45f
     }
 
     companion object {
-        /** Luminancia media por debajo de la cual un borde se considera muerto. */
         private const val DARK_EDGE = 10f
-
-        /** Luminancia que deben tener los otros bordes para activar el rescate. */
         private const val BRIGHT_EDGE = 28f
-
-        /** Tiempo que se mantiene la ventana detectada ante escenas oscuras. */
         private const val WINDOW_HOLD_MS = 15_000L
+
+        private const val PROBE_COLS = 12
+        private const val PROBE_ROWS = 8
+        private const val PROBE_COUNT = PROBE_COLS * PROBE_ROWS
+
+        /** Retardo corto tras cada fotograma para que el suavizado converja exacto. */
+        private const val STATIC_SETTLE_MS = 55L
+
+        private val EDGES = LedEdge.values()
+        private val RESCUE_FRACS = floatArrayOf(0.06f, 0.12f, 0.18f)
     }
 }
+

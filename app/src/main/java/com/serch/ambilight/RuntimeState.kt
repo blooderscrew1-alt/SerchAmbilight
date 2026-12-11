@@ -62,7 +62,13 @@ object RuntimeState {
     @Volatile var color: Int = 0xFFFFFFFF.toInt()
 
     @Volatile var lastFrame: IntArray? = null
+    @Volatile var frameSeq: Long = 0L
     @Volatile var audioLevels: FloatArray? = null
+
+    fun publishFrame(colors: IntArray?) {
+        lastFrame = colors
+        frameSeq++
+    }
 
     fun reset() {
         serviceRunning = false
@@ -86,6 +92,7 @@ object RuntimeState {
         captureRequestShown = false
         captureRequestAt = 0L
         lastFrame = null
+        frameSeq = 0L
         audioLevels = null
     }
 
